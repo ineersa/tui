@@ -50,6 +50,7 @@ final class ScreenWriter
     private bool $scrollbackMatchesLines = false;
     private bool $showHardwareCursor = true;
     private int $scrollOffset = 0;
+    private bool $splitRegions = false;
 
     /** @var array{row: int, col: int, shape: int}|null */
     private ?array $previousCursorPos = null;
@@ -81,9 +82,14 @@ final class ScreenWriter
      * When the content exceeds the viewport, the viewport normally shows
      * the bottom portion. A positive scroll offset shifts the viewport
      * up by that many lines.
+     * Scroll offsets are not supported with committed regions and must be zero.
      */
     public function setScrollOffset(int $offset): void
     {
+        if ($this->splitRegions && $offset > 0) {
+            throw new LogicException('Scroll offsets are not supported with committed regions.');
+        }
+
         if ($this->scrollOffset !== $offset = max(0, $offset)) {
             $this->scrollOffset = $offset;
             $this->reset();
@@ -98,8 +104,24 @@ final class ScreenWriter
         return $this->scrollOffset;
     }
 
-    public function writeFrame(LineBufferInterface $lines): void
+    public function writeFrame(LineBufferInterface $lines, int $committedLineCount = 0, int $transientRowCount = 0): void
     {
+        if (!$this->terminal->isVirtual() && ($this->splitRegions || $committedLineCount > 0)) {
+            if ($this->scrollOffset > 0) {
+                throw new LogicException('Scroll offsets are not supported with committed regions.');
+            }
+            if (!$this->splitRegions) {
+                $top = max(0, $this->maxLinesRendered - $this->terminal->getRows());
+                $this->hardwareCursorRow -= $top;
+                $this->maxLinesRendered -= $top;
+                $this->previousLines = null;
+                $this->splitRegions = true;
+            }
+            $this->writeSplitFrame($lines, $committedLineCount, $transientRowCount);
+
+            return;
+        }
+
         if ($this->scrollOffset > 0) {
             $totalLines = \count($lines);
             $rows = $this->terminal->getRows();
@@ -156,6 +178,12 @@ final class ScreenWriter
      */
     public function followTermuxHeightChange(int $previousRows, int $rows): void
     {
+        if ($this->splitRegions) {
+            $this->reset();
+
+            return;
+        }
+
         // Lines above the screen; until the content fills the screen, the rows above it are unknown unless the screen was cleared
         $top = $this->maxLinesRendered - $previousRows;
         if ($top < 0 && $this->screenCleared) {
@@ -218,6 +246,83 @@ final class ScreenWriter
             'line_count' => null === $this->previousLines ? 0 : \count($this->previousLines),
             'cursor_row' => $this->hardwareCursorRow,
         ];
+    }
+
+    /**
+     * Paint a committed prefix and a live region without ever scrolling live rows.
+     * In this mode previousLines and hardwareCursorRow are viewport-relative.
+     */
+    private function writeSplitFrame(LineBufferInterface $lines, int $committed, int $transient): void
+    {
+        $rows = $this->terminal->getRows();
+        $columns = $this->terminal->getColumns();
+        $liveCount = \count($lines) - $committed;
+        $buffer = "\x1b[?2026h\x1b[?25l";
+        $screen = $this->previousLines?->toArray() ?? [];
+
+        if (0 !== $this->previousWidth && $this->previousWidth !== $columns) {
+            $buffer .= "\x1b[2J\x1b[3J\x1b[H";
+            $this->hardwareCursorRow = 0;
+            $this->maxLinesRendered = 0;
+            $this->scrollbackLineCount = 0;
+            $screen = [];
+        }
+        $target = max($this->scrollbackLineCount, $committed - ($rows - min($liveCount - $transient, $rows)));
+
+        // Grow from the original cursor row. Until we own a full screen this
+        // can move shell output, but no application row, into scrollback.
+        $height = min($rows, max($this->maxLinesRendered, $committed - $this->scrollbackLineCount + min($liveCount, $rows)));
+        if ($height > $this->maxLinesRendered) {
+            $bottom = max(0, $this->maxLinesRendered - 1);
+            $buffer .= $this->moveToRow($bottom);
+            $buffer .= str_repeat("\r\n", $height - max(1, $this->maxLinesRendered));
+            $this->hardwareCursorRow = $height - 1;
+            $this->maxLinesRendered = $height;
+        }
+
+        // A popup may cover the next committed lines. Restore precisely the
+        // rows about to leave the screen before pushing them, in bounded chunks.
+        while ($this->scrollbackLineCount < $target) {
+            $chunk = min($rows, $target - $this->scrollbackLineCount);
+            for ($row = 0; $row < $chunk; ++$row) {
+                $line = $lines->getLine($this->scrollbackLineCount + $row);
+                if (($screen[$row] ?? null) !== $line) {
+                    $buffer .= $this->moveToRow($row)."\r\x1b[2K".$this->prepareLine($line);
+                    $screen[$row] = $line;
+                }
+            }
+            $buffer .= $this->moveToRow($rows - 1).str_repeat("\r\n", $chunk);
+            $screen = array_pad(\array_slice($screen, $chunk), $rows, '');
+            $this->scrollbackLineCount += $chunk;
+        }
+
+        $visible = max(0, $committed - $this->scrollbackLineCount);
+        $frame = array_pad($lines->slice($this->scrollbackLineCount, $visible), $height, '');
+        $live = $lines->slice(max($committed, \count($lines) - $rows), min($liveCount, $rows));
+        $start = min($visible, $rows - \count($live));
+        array_splice($frame, $start, \count($live), $live);
+        foreach ($frame as $row => $line) {
+            if (($screen[$row] ?? null) !== $line) {
+                $buffer .= $this->moveToRow($row)."\r\x1b[2K".$this->prepareLine($line);
+            }
+        }
+        $this->terminal->write($buffer);
+        $this->previousLines = new ArrayLineBuffer($frame);
+        $cursor = $this->findCursorPosition(new ArrayLineBuffer($live));
+        if (null !== $cursor) {
+            $cursor['row'] += $start;
+        }
+        $this->positionHardwareCursor($cursor, $height);
+        $this->terminal->write("\x1b[?2026l");
+        $this->previousWidth = $columns;
+    }
+
+    private function moveToRow(int $row): string
+    {
+        $delta = $row - $this->hardwareCursorRow;
+        $this->hardwareCursorRow = $row;
+
+        return 0 === $delta ? '' : "\x1b[".abs($delta).($delta > 0 ? 'B' : 'A');
     }
 
     /**

@@ -21,6 +21,7 @@ use Symfony\Component\Tui\Style\StyleSheet;
 use Symfony\Component\Tui\Widget\AbstractWidget;
 use Symfony\Component\Tui\Widget\ContainerWidget;
 use Symfony\Component\Tui\Widget\Figlet\FontRegistry;
+use Symfony\Component\Tui\Widget\ParentInterface;
 
 /**
  * Renders the widget tree with style resolution, layout, and chrome.
@@ -62,10 +63,21 @@ final class Renderer implements WidgetRendererInterface
      */
     private \WeakMap $styleCache;
 
+    /**
+     * Subtree regions in widget-relative rows, cached alongside the rendered lines.
+     * Moving a cached subtree only changes its placement, not these offsets.
+     *
+     * @var \WeakMap<AbstractWidget, array{int, list<array{int, int}>}>
+     */
+    private \WeakMap $regionCache;
+    private int $committedLineCount = 0;
+    private int $transientRowCount = 0;
+
     public function __construct(?StyleSheet $styleSheet = null, ?FontRegistry $fontRegistry = null)
     {
         $this->fontRegistry = $fontRegistry ?? new FontRegistry();
         $this->styleCache = new \WeakMap();
+        $this->regionCache = new \WeakMap();
         $this->positionTracker = new PositionTracker();
         $this->layoutEngine = new LayoutEngine($this, $this->positionTracker, $this->fontRegistry);
         $this->chromeApplier = new ChromeApplier($this);
@@ -122,7 +134,26 @@ final class Renderer implements WidgetRendererInterface
 
         $this->positionTracker->setWidgetRect($root, new WidgetRect(0, 0, $columns, \count($result)));
 
+        [$this->committedLineCount, $transient] = $this->regionCache[$root] ?? [0, []];
+        $this->transientRowCount = 0;
+        usort($transient, static fn (array $a, array $b): int => $a[0] <=> $b[0]);
+        $end = $this->committedLineCount;
+        foreach ($transient as [$first, $last]) {
+            $this->transientRowCount += max(0, $last - max($first, $end));
+            $end = max($end, $last);
+        }
+
         return $result;
+    }
+
+    public function getCommittedLineCount(): int
+    {
+        return $this->committedLineCount;
+    }
+
+    public function getTransientRowCount(): int
+    {
+        return $this->transientRowCount;
     }
 
     public function renderWidgetLines(AbstractWidget $widget, RenderContext $context): LineBufferInterface
@@ -132,7 +163,7 @@ final class Renderer implements WidgetRendererInterface
         $cacheColumns = $context->getColumns();
         $cacheRows = $context->getRows();
         $cached = $widget->getRenderCache($cacheColumns, $cacheRows);
-        if (null !== $cached) {
+        if (null !== $cached && isset($this->regionCache[$widget])) {
             return $cached;
         }
 
@@ -141,6 +172,7 @@ final class Renderer implements WidgetRendererInterface
         if ($resolvedStyle->getHidden()) {
             $lines = new ArrayLineBuffer([]);
             $widget->setRenderCache($lines, $cacheColumns, $cacheRows);
+            $this->regionCache[$widget] = [0, []];
 
             return $lines;
         }
@@ -168,8 +200,42 @@ final class Renderer implements WidgetRendererInterface
         $this->validateLines($widget, $lines, $context->getColumns());
         $widget->setRenderCache($lines, $cacheColumns, $cacheRows);
         $this->positionTracker->markRendered($widget);
+        $this->cacheRegions($widget, \count($lines));
 
         return $lines;
+    }
+
+    private function cacheRegions(AbstractWidget $widget, int $height): void
+    {
+        $committed = 0;
+        $transient = [];
+        if ($widget instanceof ParentInterface && $this->positionTracker->isActive()) {
+            [$origin] = $this->positionTracker->currentOffset();
+            foreach ($widget->all() as $child) {
+                if ($this->resolveStyle($child)->getHidden() || null === $rect = $this->positionTracker->getWidgetRect($child)) {
+                    continue;
+                }
+                [$childCommitted, $childTransient] = $this->regionCache[$child] ?? [0, []];
+                $offset = $rect->row - $origin;
+                if ($child->isFinal() && $rect->rows > 0) {
+                    $childCommitted = $rect->rows;
+                }
+                if ($childCommitted > 0) {
+                    $committed = max(0, min($height, $offset + $childCommitted));
+                }
+                if ($child->isTransient()) {
+                    $childTransient = [[0, $rect->rows]];
+                }
+                foreach ($childTransient as [$first, $last]) {
+                    $first = max(0, $offset + $first);
+                    $last = min($height, $offset + $last);
+                    if ($last > $first) {
+                        $transient[] = [$first, $last];
+                    }
+                }
+            }
+        }
+        $this->regionCache[$widget] = [$widget->isFinal() ? $height : $committed, $widget->isTransient() ? [[0, $height]] : $transient];
     }
 
     public function resolveStyle(AbstractWidget $widget): Style

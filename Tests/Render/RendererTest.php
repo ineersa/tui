@@ -34,6 +34,98 @@ use Symfony\Component\Tui\Widget\TextWidget;
 
 class RendererTest extends TestCase
 {
+    public function testRegionCountsSurviveCachedSubtreesAndTheirMovement()
+    {
+        $renderer = new Renderer();
+        $root = new ContainerWidget();
+        $heading = new TextWidget('heading');
+        $transcript = new ContainerWidget();
+        $final = (new TextWidget('final'))->finalize();
+        $transcript->add(new TextWidget('unflagged'));
+        $transcript->add($final);
+        $popup = (new TextWidget("popup\nsecond"))->transient();
+        $root->add($heading);
+        $root->add($transcript);
+        $root->add($popup);
+        $root->add(new TextWidget('footer'));
+
+        foreach ([3, 3, 4] as $index => $committed) {
+            if (2 === $index) {
+                $heading->setText("heading\nextra");
+            }
+            $renderer->renderFrame($root, 40, 10);
+            $this->assertSame($committed, $renderer->getCommittedLineCount());
+            $this->assertSame(2, $renderer->getTransientRowCount());
+        }
+        $final->finalize(false);
+        $popup->transient(false);
+        $renderer->renderFrame($root, 40, 10);
+        $this->assertSame(0, $renderer->getCommittedLineCount());
+        $this->assertSame(0, $renderer->getTransientRowCount());
+    }
+
+    public function testRegionCountsIncludeChromeAndGapsAndExcludeHiddenWidgets()
+    {
+        $root = new ContainerWidget();
+        $root->setStyle(new Style(padding: Padding::all(1), gap: 2));
+        $root->add(new TextWidget('heading'));
+        $final = (new TextWidget('final'))->finalize();
+        $final->setStyle(new Style(padding: Padding::all(1)));
+        $root->add($final);
+        $hidden = (new TextWidget('hidden'))->finalize()->transient();
+        $hidden->setStyle(new Style(hidden: true));
+        $root->add($hidden);
+        $root->add((new TextWidget('popup'))->transient());
+        $root->add(new TextWidget('footer'));
+        foreach ([new Renderer(), new Renderer()] as $renderer) {
+            $renderer->renderFrame($root, 40, 20);
+            $this->assertSame(7, $renderer->getCommittedLineCount());
+            $this->assertSame(1, $renderer->getTransientRowCount());
+        }
+    }
+
+    public function testAnEmptyFinalWidgetDoesNotReuseItsPreviousBottomRow()
+    {
+        $final = new class extends AbstractWidget {
+            public bool $empty = false;
+
+            public function render(RenderContext $context): array
+            {
+                return $this->empty ? [] : ['final'];
+            }
+        };
+        $root = new ContainerWidget();
+        $root->add(new TextWidget('heading'));
+        $root->add($final->finalize()->transient());
+        $root->add(new TextWidget('footer'));
+        $renderer = new Renderer();
+        $renderer->renderFrame($root, 40, 10);
+        $this->assertSame(2, $renderer->getCommittedLineCount());
+        $final->empty = true;
+        $final->invalidate();
+        $renderer->renderFrame($root, 40, 10);
+        $this->assertSame(0, $renderer->getCommittedLineCount());
+        $this->assertSame(0, $renderer->getTransientRowCount());
+    }
+
+    public function testOverlappingTransientWidgetsCountEachLiveRowOnce()
+    {
+        $root = new ContainerWidget();
+        $root->add((new TextWidget('final'))->finalize()->transient());
+        $popup = (new ContainerWidget())->transient();
+        $popup->setStyle(new Style(direction: Direction::Horizontal));
+        $popup->add((new TextWidget("one\ntwo"))->transient());
+        $popup->add((new TextWidget('three'))->transient());
+        $root->add($popup);
+        $renderer = new Renderer();
+        $renderer->renderFrame($root, 40, 10);
+        $this->assertSame(1, $renderer->getCommittedLineCount());
+        $this->assertSame(2, $renderer->getTransientRowCount());
+        $popup->transient(false);
+        $renderer->renderFrame($root, 40, 10);
+        $this->assertSame(2, $renderer->getTransientRowCount());
+    }
+
     // ---------------------------------------------------------------
     // Render caching
     // ---------------------------------------------------------------

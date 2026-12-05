@@ -14,6 +14,7 @@ namespace Symfony\Component\Tui\Tests\Render;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Symfony\Component\Tui\Ansi\AnsiUtils;
+use Symfony\Component\Tui\Exception\LogicException;
 use Symfony\Component\Tui\Exception\RenderException;
 use Symfony\Component\Tui\Render\ArrayLineBuffer;
 use Symfony\Component\Tui\Render\ConcatenatedLineBuffer;
@@ -30,6 +31,178 @@ class ScreenWriterTest extends TestCase
     private const CLEAR_LINE = "\x1b[2K";
     private const HIDE_CURSOR = "\x1b[?25l";
     private const SHOW_CURSOR = "\x1b[?25h";
+
+    public function testCommittedAndLiveRegions()
+    {
+        $screen = new ScreenBuffer(40, 8);
+        $output = '';
+        $terminal = $this->createStub(TerminalInterface::class);
+        $terminal->method('getColumns')->willReturn(40);
+        $terminal->method('getRows')->willReturn(8);
+        $terminal->method('isVirtual')->willReturn(false);
+        $terminal->method('write')->willReturnCallback(static function (string $data) use ($screen, &$output): void {
+            $screen->write($data);
+            $output .= $data;
+        });
+        $writer = new ScreenWriter($terminal);
+        $scrolled = 0;
+        foreach (self::splitFrames() as $name => [$committed, $live, $transient]) {
+            $output = '';
+            $writer->writeFrame(new ArrayLineBuffer([...$committed, ...$live]), \count($committed), $transient);
+            $scrolled = max($scrolled, \count($committed) - (8 - min(\count($live) - $transient, 8)));
+            $expected = array_pad(\array_slice($committed, $scrolled), 8, '');
+            $block = \array_slice($live, -8);
+            $start = min(\count($committed) - $scrolled, 8 - \count($block));
+            array_splice($expected, $start, \count($block), $block);
+            $this->assertSame(\array_slice($committed, 0, $scrolled), array_map('rtrim', $screen->getScrollback()), $name);
+            $this->assertSame($expected, array_map('rtrim', $screen->getLines()), $name);
+            $this->assertStringNotContainsString("\x1b[2J", $output, $name);
+            $this->assertStringNotContainsString("\x1b[3J", $output, $name);
+            $this->assertDoesNotMatchRegularExpression('/\x1b\[[0-9;]*r/', $output, $name);
+        }
+    }
+
+    public function testSplitInitialGrowthPreservesShellOutput()
+    {
+        foreach ([true, false] as $growLive) {
+            $screen = new ScreenBuffer(40, 8);
+            $screen->write("shell1\r\nshell2\r\nshell3\r\n");
+            $terminal = $this->createStub(TerminalInterface::class);
+            $terminal->method('getColumns')->willReturn(40);
+            $terminal->method('getRows')->willReturn(8);
+            $terminal->method('isVirtual')->willReturn(false);
+            $terminal->method('write')->willReturnCallback($screen->write(...));
+            $writer = new ScreenWriter($terminal);
+            for ($height = 2; $height <= 8; ++$height) {
+                $lines = array_map(static fn (int $i): string => 'row'.$i, range(1, $height));
+                $writer->writeFrame(new ArrayLineBuffer($lines), $growLive ? 1 : $height - 1);
+                $shellScrolled = max(0, $height - 5);
+                $this->assertSame(\array_slice(['shell1', 'shell2', 'shell3'], 0, $shellScrolled), array_map('rtrim', $screen->getScrollback()));
+                $this->assertSame(array_pad([...\array_slice(['shell1', 'shell2', 'shell3'], $shellScrolled), ...$lines], 8, ''), array_map('rtrim', $screen->getLines()));
+            }
+        }
+    }
+
+    public function testSplitReplayRecomputesScrollbackWithoutCountingTransientRows()
+    {
+        foreach ([0, 3, 12] as $transient) {
+            $screen = new ScreenBuffer(40, 8);
+            $output = '';
+            $terminal = $this->createStub(TerminalInterface::class);
+            $terminal->method('getColumns')->willReturn(40);
+            $terminal->method('getRows')->willReturn(8);
+            $terminal->method('isVirtual')->willReturn(false);
+            $terminal->method('write')->willReturnCallback(static function (string $data) use ($screen, &$output): void {
+                $screen->write($data);
+                $output .= $data;
+            });
+            $writer = new ScreenWriter($terminal);
+            $committed = array_map(static fn (int $i): string => 'T'.$i, range(1, 20));
+            $writer->writeFrame(new ArrayLineBuffer([...$committed, 'card1', 'card2', 'card3', 'input', 'footer']), 20);
+            $live = ['input', ...array_fill(0, $transient, 'popup'), 'footer'];
+            $writer->writeFrame(new ArrayLineBuffer([...$committed, ...$live]), 20, $transient);
+            $this->assertCount(17, $screen->getScrollback());
+            $writer->reset();
+            $writer->writeFrame(new ArrayLineBuffer([...$committed, ...$live]), 20, $transient);
+            $this->assertSame(\array_slice($committed, 0, 14), array_map('rtrim', $screen->getScrollback()));
+            $writer->writeFrame(new ArrayLineBuffer([...$committed, 'input', 'footer']), 20);
+            $this->assertSame([...\array_slice($committed, 14), 'input', 'footer'], array_map('rtrim', $screen->getLines()));
+
+            // Normal frames ignore a changed scrolled-out line; replay picks it up.
+            $committed[0] = 'edited';
+            $output = '';
+            $writer->writeFrame(new ArrayLineBuffer([...$committed, 'input', 'footer']), 20);
+            $this->assertStringNotContainsString('edited', $output);
+            $this->assertSame('T1', rtrim($screen->getScrollback()[0]));
+            $writer->followTermuxHeightChange(8, 8);
+            $writer->writeFrame(new ArrayLineBuffer([...$committed, 'input', 'footer']), 20);
+            $this->assertSame('edited', rtrim($screen->getScrollback()[0]));
+        }
+    }
+
+    public function testSplitWidthChangeReplaysAndOnlyLiveMarkersPositionTheCursor()
+    {
+        $columns = 40;
+        $output = '';
+        $screen = new ScreenBuffer(40, 5);
+        $terminal = $this->createStub(TerminalInterface::class);
+        $terminal->method('getColumns')->willReturnCallback(static function () use (&$columns): int { return $columns; });
+        $terminal->method('getRows')->willReturn(5);
+        $terminal->method('isVirtual')->willReturn(false);
+        $terminal->method('write')->willReturnCallback(static function (string $data) use ($screen, &$output): void {
+            $screen->write($data);
+            $output .= $data;
+        });
+        $writer = new ScreenWriter($terminal);
+        $marker = AnsiUtils::cursorMarker();
+        $writer->writeFrame(new ArrayLineBuffer(['A', 'B', 'C', 'D'.$marker, 'input', 'footer']), 4);
+        $this->assertStringNotContainsString(' q', $output);
+        $output = '';
+        $writer->writeFrame(new ArrayLineBuffer(['A', 'B', 'C', 'D', 'input'.$marker, 'footer']), 4);
+        $this->assertStringContainsString(' q', $output);
+        $this->assertSame(['line_count' => 5, 'cursor_row' => 3], $writer->getState());
+        $columns = 39;
+        $output = '';
+        $writer->writeFrame(new ArrayLineBuffer(['new A', 'B', 'C', 'D', 'input', 'footer']), 4);
+        $this->assertStringContainsString(self::CLEAR_SCREEN, $output);
+        $this->assertSame(['new A'], array_map('rtrim', $screen->getScrollback()));
+        $this->assertSame(['B', 'C', 'D', 'input', 'footer'], array_map('rtrim', $screen->getLines()));
+    }
+
+    public function testSplitRegionsRejectScrollOffsets()
+    {
+        $terminal = $this->createStub(TerminalInterface::class);
+        $terminal->method('getColumns')->willReturn(40);
+        $terminal->method('getRows')->willReturn(5);
+        $terminal->method('isVirtual')->willReturn(false);
+        $writer = new ScreenWriter($terminal);
+        $writer->writeFrame(new ArrayLineBuffer(['final', 'live']), 1);
+        $this->expectException(LogicException::class);
+        $writer->setScrollOffset(1);
+    }
+
+    public function testVirtualTerminalIgnoresRegionsByteForByte()
+    {
+        $legacy = new VirtualTerminal(40, 8);
+        $flagged = new VirtualTerminal(40, 8);
+        $legacyWriter = new ScreenWriter($legacy);
+        $flaggedWriter = new ScreenWriter($flagged);
+        foreach (self::splitFrames() as [$committed, $live, $transient]) {
+            $lines = new ArrayLineBuffer([...$committed, ...$live]);
+            $legacyWriter->writeFrame($lines);
+            $flaggedWriter->writeFrame($lines, \count($committed), $transient);
+            $this->assertSame($legacy->getOutput(), $flagged->getOutput());
+        }
+    }
+
+    public static function splitFrames(): iterable
+    {
+        $lines = static fn (int $n): array => array_map(static fn (int $i): string => 'T'.$i, range(1, $n));
+        $live = ['input', 'footer'];
+        yield 'not full' => [$lines(3), $live, 0];
+        yield 'exactly full' => [$lines(6), $live, 0];
+        yield 'push' => [$lines(8), $live, 0];
+        yield 'popup open' => [$lines(8), ['input', 'P1', 'P2', 'P3', 'footer'], 3];
+        yield 'popup shrink' => [$lines(8), ['input', 'P1', 'footer'], 1];
+        yield 'popup close' => [$lines(8), $live, 0];
+        yield 'commit under popup' => [$lines(10), ['input', 'P1', 'P2', 'P3', 'footer'], 3];
+        yield 'close after commit' => [$lines(10), $live, 0];
+        yield 'lasting growth' => [$lines(10), ['card1', 'card2', 'card3', 'card4', ...$live], 0];
+        yield 'lasting committed' => [$lines(14), $live, 0];
+        yield 'lasting growth again' => [$lines(14), ['card1', 'card2', 'card3', 'card4', ...$live], 0];
+        yield 'lasting vanishes' => [$lines(14), $live, 0];
+        yield 'fill blanks' => [$lines(17), $live, 0];
+        yield 'bulk commit' => [$lines(44), $live, 0];
+        yield 'huge popup' => [$lines(44), ['input', ...array_fill(0, 12, 'popup'), 'footer'], 12];
+        yield 'commit under huge popup' => [$lines(47), ['input', ...array_fill(0, 12, 'popup'), 'footer'], 12];
+        yield 'huge popup closes' => [$lines(47), $live, 0];
+        for ($i = 0; $i < 20; ++$i) {
+            yield 'open '.$i => [$lines(47), ['input', 'popup', 'footer'], 1];
+            yield 'close '.$i => [$lines(47), $live, 0];
+            yield 'four '.$i => [$lines(47), ['card1', 'card2', ...$live], 0];
+            yield 'three '.$i => [$lines(47), ['card1', ...$live], 0];
+        }
+    }
 
     // --- Full render (initial) ---
 

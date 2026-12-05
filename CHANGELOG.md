@@ -1,6 +1,11 @@
 CHANGELOG
 =========
 
+8.3
+---
+
+ * Add `AbstractWidget::finalize()` and `AbstractWidget::transient()` to keep committed transcript lines in native terminal scrollback while repainting live regions in place
+
 8.2
 ---
 

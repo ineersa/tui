@@ -25,6 +25,7 @@ use Symfony\Component\Tui\Render\Renderer;
 use Symfony\Component\Tui\Style\Style;
 use Symfony\Component\Tui\Style\StyleSheet;
 use Symfony\Component\Tui\Terminal\ScreenBuffer;
+use Symfony\Component\Tui\Terminal\TerminalInterface;
 use Symfony\Component\Tui\Terminal\VirtualTerminal;
 use Symfony\Component\Tui\Tui;
 use Symfony\Component\Tui\Widget\ContainerWidget;
@@ -34,6 +35,30 @@ use Symfony\Component\Tui\Widget\TextWidget;
 
 class TuiTest extends TestCase
 {
+    public function testProcessRenderPassesWidgetRegionsToTheWriter()
+    {
+        $screen = new ScreenBuffer(40, 5);
+        $terminal = $this->createStub(TerminalInterface::class);
+        $terminal->method('getEventDispatcher')->willReturn(new EventDispatcher());
+        $terminal->method('getColumns')->willReturn(40);
+        $terminal->method('getRows')->willReturn(5);
+        $terminal->method('isVirtual')->willReturn(false);
+        $terminal->method('write')->willReturnCallback($screen->write(...));
+        $tui = new Tui(terminal: $terminal);
+        $tui->add((new TextWidget("A\nB\nC\nD"))->finalize());
+        $tui->add($popup = (new TextWidget('popup'))->transient());
+        $tui->add(new TextWidget('footer'));
+        $tui->requestRender();
+        $tui->processRender();
+        $this->assertSame([], $screen->getScrollback());
+        $this->assertSame(['A', 'B', 'C', 'popup', 'footer'], array_map('rtrim', $screen->getLines()));
+        $popup->setText("popup\nsecond");
+        $tui->requestRender();
+        $tui->processRender();
+        $this->assertSame([], $screen->getScrollback());
+        $this->assertSame(['A', 'B', 'popup', 'second', 'footer'], array_map('rtrim', $screen->getLines()));
+    }
+
     public function testRejectsTerminalUsingDifferentEventDispatcher()
     {
         $this->expectException(InvalidArgumentException::class);

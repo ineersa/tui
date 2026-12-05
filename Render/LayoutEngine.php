@@ -182,6 +182,10 @@ final class LayoutEngine
                 $cacheHit = $nonFillCacheHits[$index] ?? false;
 
                 if (0 === \count($childLines)) {
+                    if ($hasPositionStack) {
+                        [$parentAbsRow, $parentAbsCol] = $this->positionTracker->currentOffset();
+                        $this->positionTracker->setWidgetRect($child, new WidgetRect($parentAbsRow + $lineCount, $parentAbsCol, $columns, 0));
+                    }
                     continue;
                 }
 
