@@ -295,9 +295,10 @@ final class ScreenWriter
         $visible = max(0, $committed - $this->scrollbackLineCount);
         $frame = array_pad($lines->slice($this->scrollbackLineCount, $visible), $height, '');
         $live = $lines->slice(max($committed, \count($lines) - $rows), min($liveCount, $rows));
-        $start = min($visible, $rows - \count($live));
+        // Retained free rows belong above the live region, never below its footer.
+        $start = $height - \count($live);
         array_splice($frame, $start, \count($live), $live);
-        $this->splitContentLineCount = max($visible, $start + \count($live));
+        $this->splitContentLineCount = [] === $live ? $visible : $height;
         foreach ($frame as $row => $line) {
             if (($screen[$row] ?? null) !== $line) {
                 $buffer .= $this->moveToRow($row)."\r\x1b[2K".$this->prepareLine($line);

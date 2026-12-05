@@ -67,7 +67,7 @@ final class Renderer implements WidgetRendererInterface
      * Subtree regions in widget-relative rows, cached alongside the rendered lines.
      * Moving a cached subtree only changes its placement, not these offsets.
      *
-     * @var \WeakMap<AbstractWidget, array{LineBufferInterface, int, list<array{int, int}>}>
+     * @var \WeakMap<AbstractWidget, array{\WeakReference<LineBufferInterface>, int, list<array{int, int}>}>
      */
     private \WeakMap $regionCache;
     private int $committedLineCount = 0;
@@ -157,7 +157,7 @@ final class Renderer implements WidgetRendererInterface
         $cacheColumns = $context->getColumns();
         $cacheRows = $context->getRows();
         $cached = $widget->getRenderCache($cacheColumns, $cacheRows);
-        if (null !== $cached && $cached === ($this->regionCache[$widget][0] ?? null)) {
+        if (null !== $cached && $cached === ($this->regionCache[$widget][0] ?? null)?->get()) {
             return $cached;
         }
 
@@ -166,7 +166,7 @@ final class Renderer implements WidgetRendererInterface
         if ($resolvedStyle->getHidden()) {
             $lines = new ArrayLineBuffer([]);
             $widget->setRenderCache($lines, $cacheColumns, $cacheRows);
-            $this->regionCache[$widget] = [$lines, 0, []];
+            $this->regionCache[$widget] = [\WeakReference::create($lines), 0, []];
 
             return $lines;
         }
@@ -209,7 +209,8 @@ final class Renderer implements WidgetRendererInterface
         if ($widget instanceof ContainerWidget && !$this->postRenderOverridden[$widget::class] && $this->positionTracker->isActive()) {
             [$origin] = $this->positionTracker->currentOffset();
             $style = $this->resolveStyle($widget);
-            $gap = Direction::Vertical === ($style->getDirection() ?? Direction::Vertical) ? ($style->getGap() ?? 0) : 0;
+            $vertical = Direction::Vertical === ($style->getDirection() ?? Direction::Vertical);
+            $gap = $style->getGap() ?? 0;
             $previousPlaced = false;
             $lastingSeen = false;
             foreach ($widget->all() as $child) {
@@ -218,18 +219,23 @@ final class Renderer implements WidgetRendererInterface
                 }
                 [, $childCommitted, $childTransient] = $this->regionCache[$child] ?? [null, 0, []];
                 $offset = $rect->row - $origin;
-                $transientChild = $child->isTransient();
-                // A plain wrapper that consists entirely of transient rows also
-                // disappears with them. Fill-expanded wrappers still occupy space.
-                if (!$transientChild && 0 === $childCommitted && $rect->rows > 0 && (!$child instanceof VerticallyExpandableInterface || !$child->isVerticallyExpanded())) {
-                    $transientChild = $this->countTransientRows($childTransient) === $rect->rows;
-                }
                 if ($child->isFinal() && $rect->rows > 0) {
                     $childCommitted = $rect->rows;
                 }
                 if ($childCommitted > 0) {
                     $committed = max($committed, min($height, $offset + $childCommitted));
                 }
+                // Horizontal siblings can retain the same rows: conservatively
+                // keep them lasting unless the container itself is transient.
+                if (!$vertical) {
+                    continue;
+                }
+                if ($child->isTransient()) {
+                    $childTransient = [[0, $rect->rows]];
+                } elseif ($child instanceof VerticallyExpandableInterface && $child->isVerticallyExpanded()) {
+                    $childTransient = [];
+                }
+                $transientChild = 0 === $childCommitted && $rect->rows > 0 && $this->countTransientRows($childTransient) === $rect->rows;
                 // Removing a transient child also removes one vertical gap.
                 // Before the first lasting child, that is the following gap;
                 // afterwards it is the gap immediately preceding the child.
@@ -238,9 +244,6 @@ final class Renderer implements WidgetRendererInterface
                 }
                 $previousPlaced = true;
                 $lastingSeen = $lastingSeen || !$transientChild;
-                if ($child->isTransient()) {
-                    $childTransient = [[0, $rect->rows]];
-                }
                 foreach ($childTransient as [$first, $last]) {
                     $first = max(0, $offset + $first);
                     $last = min($height, $offset + $last);
@@ -250,7 +253,7 @@ final class Renderer implements WidgetRendererInterface
                 }
             }
         }
-        $this->regionCache[$widget] = [$lines, $widget->isFinal() ? $height : $committed, $widget->isTransient() ? [[0, $height]] : $transient];
+        $this->regionCache[$widget] = [\WeakReference::create($lines), $widget->isFinal() ? $height : $committed, $widget->isTransient() ? [[0, $height]] : $transient];
     }
 
     /**

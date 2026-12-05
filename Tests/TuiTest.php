@@ -36,6 +36,66 @@ use Symfony\Component\Tui\Widget\TextWidget;
 
 class TuiTest extends TestCase
 {
+    #[DataProvider('popupWrappers')]
+    public function testCommittedRowsKeepATransientChildsGapLasting(bool $wrapped)
+    {
+        [$tui, $screen] = $this->createScreenTui(2);
+        $container = new ContainerWidget();
+        $container->setStyle(new Style(gap: 1));
+        $final = (new TextWidget('A'))->finalize();
+        if ($wrapped) {
+            $child = new ContainerWidget();
+            $child->add($final);
+        } else {
+            $child = $final;
+        }
+        $container->add($child->transient());
+        $container->add(new TextWidget('footer'));
+        $tui->add($container);
+        $tui->requestRender();
+        $tui->processRender();
+        $this->assertSame(['A'], $screen->getScrollback());
+        $this->assertSame(['', 'footer'], array_map('rtrim', $screen->getLines()));
+    }
+
+    public function testHorizontalStatusRowsStayLastingWhenAPopupDisappears()
+    {
+        [$tui, $screen] = $this->createScreenTui(7);
+        $container = new ContainerWidget();
+        $container->setStyle(new Style(gap: 1));
+        $container->add((new TextWidget("A\nB\nC"))->finalize());
+        $horizontal = new ContainerWidget();
+        $horizontal->setStyle(new Style(direction: Direction::Horizontal));
+        $horizontal->add(new TextWidget("S1\nS2\nS3"));
+        $horizontal->add($popup = (new TextWidget("P1\nP2\nP3"))->transient());
+        $container->add($horizontal);
+        $container->add(new TextWidget('footer'));
+        $tui->add($container);
+        foreach ([false, true] as $hidden) {
+            $popup->setStyle(new Style(hidden: $hidden));
+            $tui->requestRender();
+            $tui->processRender();
+            $this->assertSame(['A', 'B'], $screen->getScrollback());
+        }
+    }
+
+    public function testFillWrapperRowsStayLastingWhenAPopupDisappears()
+    {
+        [$tui, $screen] = $this->createScreenTui(5);
+        $tui->add((new TextWidget("A\nB\nC\nD"))->finalize());
+        $wrapper = new ContainerWidget();
+        $wrapper->expandVertically(true);
+        $wrapper->add($popup = (new TextWidget('popup'))->transient());
+        $tui->add($wrapper);
+        $tui->add(new TextWidget('footer'));
+        foreach ([false, true] as $hidden) {
+            $popup->setStyle(new Style(hidden: $hidden));
+            $tui->requestRender();
+            $tui->processRender();
+            $this->assertSame(['A'], $screen->getScrollback());
+        }
+    }
+
     public function testFlagsDoNotChangeOutputWhenCommittedRegionsAreDisabled()
     {
         $outputs = ['', ''];
@@ -84,12 +144,16 @@ class TuiTest extends TestCase
         $tui->add(new TextWidget('input'));
         $tui->add($popup = (new TextWidget("P1\nP2\nP3\nP4"))->transient());
         $tui->add(new TextWidget('footer'));
-        foreach ([true, false, true] as $hidden) {
+        foreach ([true, false, true] as $step => $hidden) {
             $popup->setStyle(new Style(hidden: $hidden));
             $tui->requestRender();
             $tui->processRender();
             $this->assertSame([], $screen->getScrollback());
-            $this->assertSame($hidden ? ['input', 'footer', '', ''] : ['P2', 'P3', 'P4', 'footer'], array_map('rtrim', $screen->getLines()));
+            $this->assertSame(match ($step) {
+                0 => ['input', 'footer', '', ''],
+                1 => ['P2', 'P3', 'P4', 'footer'],
+                2 => ['', '', 'input', 'footer'],
+            }, array_map('rtrim', $screen->getLines()));
         }
     }
 
@@ -138,11 +202,12 @@ class TuiTest extends TestCase
         $this->assertSame([], $screen->getScrollback());
     }
 
-    public function testStopUsesContentEndRatherThanRetainedEraseHeight()
+    #[DataProvider('vanishingBlockKinds')]
+    public function testStopFollowsTheAnchoredFooterAfterALiveBlockVanishes(bool $transient)
     {
         [$tui, $screen] = $this->createScreenTui(8);
         $tui->add((new TextWidget('final'))->finalize());
-        $tui->add($popup = (new TextWidget("P1\nP2\nP3\nP4"))->transient());
+        $tui->add($popup = (new TextWidget("P1\nP2\nP3\nP4"))->transient($transient));
         $tui->add(new TextWidget('footer'));
         $tui->requestRender();
         $tui->processRender();
@@ -151,8 +216,14 @@ class TuiTest extends TestCase
         $tui->processRender();
         $tui->stop();
         $screen->write('SHELL');
-        $this->assertSame(['final', 'footer', 'SHELL', '', '', '', '', ''], array_map('rtrim', $screen->getLines()));
+        $this->assertSame(['final', '', '', '', '', 'footer', 'SHELL', ''], array_map('rtrim', $screen->getLines()));
         $this->assertSame([], $screen->getScrollback());
+    }
+
+    public static function vanishingBlockKinds(): iterable
+    {
+        yield 'lasting' => [false];
+        yield 'transient' => [true];
     }
 
     private function createScreenTui(int $rows): array

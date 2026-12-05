@@ -37,6 +37,19 @@ use Symfony\Component\Tui\Widget\TextWidget;
 
 class RendererTest extends TestCase
 {
+    public function testRegionCacheDoesNotRetainAnInvalidatedWidgetsBuffer()
+    {
+        $renderer = new Renderer();
+        foreach ([false, true] as $hidden) {
+            $widget = new TextWidget('old buffer');
+            $widget->setStyle(new Style(hidden: $hidden));
+            $buffer = \WeakReference::create($renderer->renderWidgetLines($widget, new RenderContext(40, 10)));
+            $this->assertNotNull($buffer->get());
+            $widget->invalidate();
+            $this->assertNull($buffer->get());
+        }
+    }
+
     public function testRegionCacheMatchesTheExactRenderedBuffer()
     {
         $root = new ContainerWidget();
@@ -266,7 +279,7 @@ class RendererTest extends TestCase
         $this->assertSame(0, $renderer->getTransientRowCount());
     }
 
-    public function testOverlappingTransientWidgetsCountEachLiveRowOnce()
+    public function testHorizontalRowsAreLastingUnlessTheContainerIsTransient()
     {
         $root = new ContainerWidget();
         $root->add((new TextWidget('final'))->finalize()->transient());
@@ -281,7 +294,7 @@ class RendererTest extends TestCase
         $this->assertSame(2, $renderer->getTransientRowCount());
         $popup->transient(false);
         $renderer->renderFrame($root, 40, 10);
-        $this->assertSame(2, $renderer->getTransientRowCount());
+        $this->assertSame(0, $renderer->getTransientRowCount());
     }
 
     // ---------------------------------------------------------------

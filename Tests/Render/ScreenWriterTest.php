@@ -79,6 +79,35 @@ class ScreenWriterTest extends TestCase
         $this->assertStringNotContainsString("\x1b[3J", $output);
     }
 
+    public function testShortSessionLiveRowsRemainAtTheOwnedBottom()
+    {
+        $screen = new ScreenBuffer(40, 8);
+        $terminal = $this->createStub(TerminalInterface::class);
+        $terminal->method('getColumns')->willReturn(40);
+        $terminal->method('getRows')->willReturn(8);
+        $terminal->method('isVirtual')->willReturn(false);
+        $terminal->method('write')->willReturnCallback($screen->write(...));
+        $writer = new ScreenWriter($terminal, committedRegions: true);
+        $input = 'input'.AnsiUtils::cursorMarker();
+        foreach ([
+            [[], ['A', 'input', 'footer', '', '', '', '', ''], 3, 1],
+            [['P1', 'P2', 'P3', 'P4', 'P5'], ['A', 'input', 'P1', 'P2', 'P3', 'P4', 'P5', 'footer'], 8, 1],
+            [['P1'], ['A', '', '', '', '', 'input', 'P1', 'footer'], 8, 5],
+            [[], ['A', '', '', '', '', '', 'input', 'footer'], 8, 6],
+        ] as [$popup, $expected, $height, $cursor]) {
+            $writer->writeFrame(new ArrayLineBuffer(['A', $input, ...$popup, 'footer']), 1, \count($popup));
+            $this->assertSame($expected, array_map('rtrim', $screen->getLines()));
+            $this->assertSame([], $screen->getScrollback());
+            $this->assertSame(['line_count' => $height, 'cursor_row' => $cursor], $writer->getState());
+        }
+        foreach (range(2, 6) as $count) {
+            $committed = \array_slice(['A', 'B', 'C', 'D', 'E', 'F'], 0, $count);
+            $writer->writeFrame(new ArrayLineBuffer([...$committed, $input, 'footer']), $count);
+            $this->assertSame([], $screen->getScrollback());
+            $this->assertSame([...array_pad($committed, 6, ''), 'input', 'footer'], array_map('rtrim', $screen->getLines()));
+        }
+    }
+
     public function testCommittedAndLiveRegions()
     {
         $screen = new ScreenBuffer(40, 8);
@@ -93,13 +122,15 @@ class ScreenWriterTest extends TestCase
         });
         $writer = new ScreenWriter($terminal, committedRegions: true);
         $scrolled = 0;
+        $owned = 0;
         foreach (self::splitFrames() as $name => [$committed, $live, $transient]) {
             $output = '';
             $writer->writeFrame(new ArrayLineBuffer([...$committed, ...$live]), \count($committed), $transient);
             $scrolled = max($scrolled, \count($committed) - (8 - min(\count($live) - $transient, 8)));
+            $owned = max($owned, min(8, \count($committed) - $scrolled + \count($live)));
             $expected = array_pad(\array_slice($committed, $scrolled), 8, '');
             $block = \array_slice($live, -8);
-            $start = min(\count($committed) - $scrolled, 8 - \count($block));
+            $start = $owned - \count($block);
             array_splice($expected, $start, \count($block), $block);
             $this->assertSame(\array_slice($committed, 0, $scrolled), array_map('rtrim', $screen->getScrollback()), $name);
             $this->assertSame($expected, array_map('rtrim', $screen->getLines()), $name);

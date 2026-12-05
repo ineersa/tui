@@ -88,6 +88,10 @@ abstract class AbstractWidget
      * Takes effect only when the application constructs Tui with committedRegions: true.
      * Virtual terminals always use the legacy renderer.
      *
+     * Only removable layout rows count as transient; committed rows keep their child's outer gap lasting.
+     * Horizontal containers and vertically expanded children contribute lasting rows unless that
+     * container or child itself is transient. Direct children of the expanded root are not suppressed.
+     *
      * Flags are honored on widgets placed by ContainerWidget layout. Descendants
      * rendered through WidgetContext::renderWidget() by a composite are ignored;
      * flag the composite itself. Any overridden postRender() suppresses descendant
