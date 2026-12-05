@@ -190,11 +190,40 @@ class ScreenWriterTest extends TestCase
         $writer = new ScreenWriter($terminal);
         $writer->writeFrame(new ArrayLineBuffer(['A', 'B', 'C', 'D', 'E', 'F', 'G']));
         $writer->writeFrame(new ArrayLineBuffer(['A', 'B', 'C']));
-        $history = $screen->getScrollback();
         $writer->writeFrame(new ArrayLineBuffer(['A', 'L1', 'L2', 'L3', 'L4'.AnsiUtils::cursorMarker()]), 1);
         $this->assertSame(['L1', 'L2', 'L3', 'L4'], array_map('rtrim', $screen->getLines()));
-        $this->assertSame($history, $screen->getScrollback());
+        $this->assertSame(['A'], array_map('rtrim', $screen->getScrollback()));
         $this->assertSame(['line_count' => 4, 'cursor_row' => 3], $writer->getState());
+    }
+
+    public function testShortenedCommittedPrefixReplaysBeforeNewCommits()
+    {
+        foreach ([0, 2] as $remaining) {
+            $screen = new ScreenBuffer(40, 4);
+            $output = '';
+            $terminal = $this->createStub(TerminalInterface::class);
+            $terminal->method('getColumns')->willReturn(40);
+            $terminal->method('getRows')->willReturn(4);
+            $terminal->method('isVirtual')->willReturn(false);
+            $terminal->method('write')->willReturnCallback(static function (string $data) use ($screen, &$output): void {
+                $screen->write($data);
+                $output .= $data;
+            });
+            $writer = new ScreenWriter($terminal);
+            $writer->writeFrame(new ArrayLineBuffer(['A', 'B', 'C', 'D', 'E', 'F', 'footer']), 6);
+            $this->assertSame(['A', 'B', 'C'], array_map('rtrim', $screen->getScrollback()));
+            $output = '';
+            $prefix = \array_slice(['new A', 'new B'], 0, $remaining);
+            $writer->writeFrame(new ArrayLineBuffer([...$prefix, 'footer']), $remaining);
+            $this->assertStringContainsString(self::CLEAR_SCREEN, $output);
+            $this->assertSame([], $screen->getScrollback());
+            $this->assertSame(array_pad([...$prefix, 'footer'], 4, ''), array_map('rtrim', $screen->getLines()));
+            $output = '';
+            $writer->writeFrame(new ArrayLineBuffer(['new A', 'new B', 'new C', 'footer']), 3);
+            $this->assertStringNotContainsString(self::CLEAR_SCREEN, $output);
+            $this->assertSame([], $screen->getScrollback());
+            $this->assertSame(['new A', 'new B', 'new C', 'footer'], array_map('rtrim', $screen->getLines()));
+        }
     }
 
     public function testVirtualTerminalIgnoresRegionsByteForByte()

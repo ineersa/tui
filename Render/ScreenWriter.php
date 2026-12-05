@@ -262,7 +262,9 @@ final class ScreenWriter
         // rows exposed at the bottom by a subsequent scroll are known blank.
         $screen = array_pad($this->previousLines?->toArray() ?? [], $rows, null);
 
-        if (0 !== $this->previousWidth && $this->previousWidth !== $columns) {
+        // A shortened prefix invalidates the old scrollback offset: replay it
+        // so newly committed lines are not hidden behind that obsolete offset.
+        if ($committed < $this->scrollbackLineCount || (0 !== $this->previousWidth && $this->previousWidth !== $columns)) {
             $buffer .= "\x1b[2J\x1b[3J\x1b[H";
             $this->hardwareCursorRow = 0;
             $this->maxLinesRendered = 0;
