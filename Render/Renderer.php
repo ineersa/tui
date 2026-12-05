@@ -213,6 +213,10 @@ final class Renderer implements WidgetRendererInterface
         // can move or clip descendants without updating their rectangles.
         if ($widget instanceof ContainerWidget && !$this->postRenderOverridden[$widget::class] && $this->positionTracker->isActive()) {
             [$origin] = $this->positionTracker->currentOffset();
+            $style = $this->resolveStyle($widget);
+            $gap = Direction::Vertical === ($style->getDirection() ?? Direction::Vertical) ? ($style->getGap() ?? 0) : 0;
+            $previousPlaced = false;
+            $lastingSeen = false;
             foreach ($widget->all() as $child) {
                 if ($this->resolveStyle($child)->getHidden() || null === $rect = $this->positionTracker->getWidgetRect($child)) {
                     continue;
@@ -223,8 +227,16 @@ final class Renderer implements WidgetRendererInterface
                     $childCommitted = $rect->rows;
                 }
                 if ($childCommitted > 0) {
-                    $committed = max(0, min($height, $offset + $childCommitted));
+                    $committed = max($committed, min($height, $offset + $childCommitted));
                 }
+                // Removing a transient child also removes one vertical gap.
+                // Before the first lasting child, that is the following gap;
+                // afterwards it is the gap immediately preceding the child.
+                if ($gap > 0 && $previousPlaced && ($child->isTransient() || !$lastingSeen)) {
+                    $transient[] = [max(0, $offset - $gap), min($height, $offset)];
+                }
+                $previousPlaced = true;
+                $lastingSeen = $lastingSeen || !$child->isTransient();
                 if ($child->isTransient()) {
                     $childTransient = [[0, $rect->rows]];
                 }

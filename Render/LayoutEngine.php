@@ -320,6 +320,12 @@ final class LayoutEngine
         }
 
         if (0 === $maxRows) {
+            if ($hasPositionStack) {
+                foreach ($children as $child) {
+                    $this->positionTracker->removeWidgetRect($child);
+                }
+            }
+
             return new ArrayLineBuffer([]);
         }
 

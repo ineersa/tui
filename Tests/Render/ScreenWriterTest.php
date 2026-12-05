@@ -196,6 +196,36 @@ class ScreenWriterTest extends TestCase
         $this->assertSame(['line_count' => 4, 'cursor_row' => 3], $writer->getState());
     }
 
+    #[DataProvider('staleLegacyPrefixes')]
+    public function testActivationReplaysStaleLegacyScrollback(array $legacyFrames, array $frame, int $committed, array $history, array $visible)
+    {
+        $screen = new ScreenBuffer(40, 4);
+        $output = '';
+        $terminal = $this->createStub(TerminalInterface::class);
+        $terminal->method('getColumns')->willReturn(40);
+        $terminal->method('getRows')->willReturn(4);
+        $terminal->method('isVirtual')->willReturn(false);
+        $terminal->method('write')->willReturnCallback(static function (string $data) use ($screen, &$output): void {
+            $screen->write($data);
+            $output .= $data;
+        });
+        $writer = new ScreenWriter($terminal);
+        foreach ($legacyFrames as $legacy) {
+            $writer->writeFrame(new ArrayLineBuffer($legacy));
+        }
+        $output = '';
+        $writer->writeFrame(new ArrayLineBuffer($frame), $committed);
+        $this->assertStringContainsString(self::CLEAR_SCREEN, $output);
+        $this->assertSame($history, array_map('rtrim', $screen->getScrollback()));
+        $this->assertSame($visible, array_map('rtrim', $screen->getLines()));
+    }
+
+    public static function staleLegacyPrefixes(): iterable
+    {
+        yield 'final text changed above viewport' => [[['old A', 'B', 'C', 'D', 'live']], ['new A', 'B', 'C', 'D', 'live'], 4, ['new A'], ['B', 'C', 'D', 'live']];
+        yield 'legacy shrink left removed suffix' => [[['A', 'B', 'C', 'D', 'E', 'F', 'G'], ['A', 'B', 'D']], ['A', 'B', 'D'], 3, [], ['A', 'B', 'D', '']];
+    }
+
     public function testShortenedCommittedPrefixReplaysBeforeNewCommits()
     {
         foreach ([0, 2] as $remaining) {

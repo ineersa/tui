@@ -51,6 +51,45 @@ class RendererTest extends TestCase
         $this->assertSame(1, $first->getCommittedLineCount());
     }
 
+    #[DataProvider('transientGapLayouts')]
+    public function testOnlySpacingIntroducedByTransientChildrenIsTransient(array $flags, int $expected)
+    {
+        $root = new ContainerWidget();
+        $root->setStyle(new Style(gap: 1));
+        foreach ($flags as $transient) {
+            $root->add((new TextWidget('row'))->transient($transient));
+        }
+        $renderer = new Renderer();
+        for ($i = 0; $i < 2; ++$i) {
+            $renderer->renderFrame($root, 40, 10);
+            $this->assertSame($expected, $renderer->getTransientRowCount());
+        }
+    }
+
+    public static function transientGapLayouts(): iterable
+    {
+        yield 'first' => [[true, false], 2];
+        yield 'first two' => [[true, true, false], 4];
+        yield 'last two' => [[false, true, true], 4];
+        yield 'both ends' => [[true, false, true], 4];
+        yield 'only transient' => [[true, true], 3];
+        yield 'middle' => [[false, true, false], 2];
+    }
+
+    public function testEmptyHorizontalLayoutForgetsChildRegions()
+    {
+        $root = new ContainerWidget();
+        $root->setStyle(new Style(direction: Direction::Horizontal, padding: new Padding(1, 0, 1, 0)));
+        $root->add($child = (new TextWidget('A'))->finalize());
+        $renderer = new Renderer();
+        $renderer->renderFrame($root, 40, 10);
+        $this->assertSame(2, $renderer->getCommittedLineCount());
+        $child->setText('');
+        $renderer->renderFrame($root, 40, 10);
+        $this->assertNull($renderer->getWidgetRect($child));
+        $this->assertSame(0, $renderer->getCommittedLineCount());
+    }
+
     public function testOmittedHorizontalChildrenDoNotContributeRegions()
     {
         $root = new ContainerWidget();
@@ -155,7 +194,7 @@ class RendererTest extends TestCase
         foreach ([new Renderer(), new Renderer()] as $renderer) {
             $renderer->renderFrame($root, 40, 20);
             $this->assertSame(7, $renderer->getCommittedLineCount());
-            $this->assertSame(1, $renderer->getTransientRowCount());
+            $this->assertSame(3, $renderer->getTransientRowCount());
         }
     }
 

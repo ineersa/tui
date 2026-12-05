@@ -51,6 +51,7 @@ final class ScreenWriter
     private bool $showHardwareCursor = true;
     private int $scrollOffset = 0;
     private bool $splitRegions = false;
+    private int $splitContentLineCount = 0;
 
     /** @var array{row: int, col: int, shape: int}|null */
     private ?array $previousCursorPos = null;
@@ -106,11 +107,19 @@ final class ScreenWriter
 
     public function writeFrame(LineBufferInterface $lines, int $committedLineCount = 0, int $transientRowCount = 0): void
     {
-        if (!$this->terminal->isVirtual() && ($this->splitRegions || $committedLineCount > 0)) {
+        if (!$this->terminal->isVirtual() && ($this->splitRegions || $committedLineCount > 0 || $transientRowCount > 0)) {
             if ($this->scrollOffset > 0) {
                 throw new LogicException('Scroll offsets are not supported with committed regions.');
             }
             if (!$this->splitRegions) {
+                // Legacy history can contain an older streamed prefix or stale
+                // rows left by a shrink. It is reusable only if it still matches.
+                if ($this->scrollbackLineCount > 0) {
+                    $changed = null === $this->previousLines ? null : $this->lineBufferDiffer->findChangedRange($lines, $this->previousLines);
+                    if (!$this->scrollbackMatchesLines || null === $this->previousLines || (null !== $changed && $changed['first'] < $this->scrollbackLineCount)) {
+                        $this->reset();
+                    }
+                }
                 $top = max(0, $this->maxLinesRendered - $this->terminal->getRows());
                 $this->hardwareCursorRow -= $top;
                 $this->maxLinesRendered -= $top;
@@ -237,13 +246,14 @@ final class ScreenWriter
 
     /**
      * Get the final cursor position for cleanup when stopping.
+     * In split mode, line_count excludes rows retained only to erase old content.
      *
      * @return array{line_count: int, cursor_row: int}
      */
     public function getState(): array
     {
         return [
-            'line_count' => null === $this->previousLines ? 0 : \count($this->previousLines),
+            'line_count' => null === $this->previousLines ? 0 : ($this->splitRegions ? $this->splitContentLineCount : \count($this->previousLines)),
             'cursor_row' => $this->hardwareCursorRow,
         ];
     }
@@ -305,6 +315,7 @@ final class ScreenWriter
         $live = $lines->slice(max($committed, \count($lines) - $rows), min($liveCount, $rows));
         $start = min($visible, $rows - \count($live));
         array_splice($frame, $start, \count($live), $live);
+        $this->splitContentLineCount = max($visible, $start + \count($live));
         foreach ($frame as $row => $line) {
             if (($screen[$row] ?? null) !== $line) {
                 $buffer .= $this->moveToRow($row)."\r\x1b[2K".$this->prepareLine($line);
