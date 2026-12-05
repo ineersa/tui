@@ -36,6 +36,63 @@ use Symfony\Component\Tui\Widget\TextWidget;
 
 class TuiTest extends TestCase
 {
+    public function testLegacyAndVirtualWidgetRectCoordinatesAreUnchanged()
+    {
+        [$legacy] = $this->createScreenTui(4, false);
+        foreach ([$legacy, new Tui(terminal: new VirtualTerminal(40, 4), committedRegions: true)] as $tui) {
+            $tui->add((new TextWidget("A\nB\nC\nD\nE\nF"))->finalize());
+            $tui->add($footer = new TextWidget('footer'));
+            $tui->requestRender();
+            $tui->processRender();
+            $this->assertSame(6, $tui->getWidgetRect($footer)?->row);
+        }
+    }
+
+    public function testEntirelyOffscreenWidgetRectsRemainUnclipped()
+    {
+        [$tui] = $this->createScreenTui(4);
+        $tui->add($first = (new TextWidget('A'))->finalize());
+        $tui->add((new TextWidget("B\nC\nD\nE\nF"))->finalize());
+        $tui->add($input = new TextWidget('input'));
+        $tui->add((new TextWidget("P1\nP2\nP3\nP4\nP5\nP6"))->transient());
+        $tui->add(new TextWidget('footer'));
+        $tui->requestRender();
+        $tui->processRender();
+        foreach ([$first, $input] as $widget) {
+            $this->assertSame(-4, $tui->getWidgetRect($widget)?->row);
+            $this->assertSame(1, $tui->getWidgetRect($widget)?->rows);
+        }
+    }
+
+    #[DataProvider('displayedWidgetLayouts')]
+    public function testWidgetRectUsesTheDisplayedRow(int $rows, string $committed, string $popupText, bool $hidePopup, int $expectedFooter, int $expectedPrefix, ?int $expectedPopup)
+    {
+        [$tui, $screen] = $this->createScreenTui($rows);
+        $tui->add($prefix = (new TextWidget($committed))->finalize());
+        $tui->add($popup = (new TextWidget($popupText))->transient());
+        $tui->add($footer = new TextWidget('footer'));
+        $tui->requestRender();
+        $tui->processRender();
+        if ($hidePopup) {
+            $popup->setStyle(new Style(hidden: true));
+            $tui->requestRender();
+            $tui->processRender();
+        }
+        $this->assertSame($expectedFooter, $tui->getWidgetRect($footer)?->row);
+        $this->assertSame('footer', rtrim($screen->getLines()[$expectedFooter]));
+        $this->assertSame($expectedPrefix, $tui->getWidgetRect($prefix)?->row);
+        if (!$hidePopup) {
+            $this->assertSame($expectedPopup, $tui->getWidgetRect($popup)?->row);
+        }
+    }
+
+    public static function displayedWidgetLayouts(): iterable
+    {
+        yield 'retained height after shrink' => [8, 'A', "P1\nP2\nP3\nP4", true, 5, 0, null];
+        yield 'committed history' => [4, "A\nB\nC\nD\nE\nF", '', false, 3, -3, null];
+        yield 'clipped live rows' => [4, 'A', "P1\nP2\nP3\nP4\nP5\nP6", false, 3, 0, -3];
+    }
+
     #[DataProvider('popupWrappers')]
     public function testCommittedRowsKeepATransientChildsGapLasting(bool $wrapped)
     {
@@ -226,7 +283,7 @@ class TuiTest extends TestCase
         yield 'transient' => [true];
     }
 
-    private function createScreenTui(int $rows): array
+    private function createScreenTui(int $rows, bool $committedRegions = true): array
     {
         $screen = new ScreenBuffer(40, $rows);
         $terminal = $this->createStub(TerminalInterface::class);
@@ -236,7 +293,7 @@ class TuiTest extends TestCase
         $terminal->method('isVirtual')->willReturn(false);
         $terminal->method('write')->willReturnCallback($screen->write(...));
 
-        return [new Tui(terminal: $terminal, committedRegions: true), $screen];
+        return [new Tui(terminal: $terminal, committedRegions: $committedRegions), $screen];
     }
 
     public function testProcessRenderPassesWidgetRegionsToTheWriter()

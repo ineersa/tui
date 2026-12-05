@@ -52,6 +52,8 @@ final class ScreenWriter
     private int $scrollOffset = 0;
     private readonly bool $committedRegions;
     private int $splitContentLineCount = 0;
+    private int $committedLineCount = 0;
+    private int $liveRowOffset = 0;
 
     /** @var array{row: int, col: int, shape: int}|null */
     private ?array $previousCursorPos = null;
@@ -105,6 +107,18 @@ final class ScreenWriter
     public function getScrollOffset(): int
     {
         return $this->scrollOffset;
+    }
+
+    /**
+     * Map a frame row to its last displayed row, without clipping off-screen rows.
+     */
+    public function getDisplayedRow(int $row): int
+    {
+        if (!$this->committedRegions) {
+            return $row;
+        }
+
+        return $row < $this->committedLineCount ? $row - $this->scrollbackLineCount : $row + $this->liveRowOffset;
     }
 
     public function writeFrame(LineBufferInterface $lines, int $committedLineCount = 0, int $transientRowCount = 0): void
@@ -294,9 +308,12 @@ final class ScreenWriter
 
         $visible = max(0, $committed - $this->scrollbackLineCount);
         $frame = array_pad($lines->slice($this->scrollbackLineCount, $visible), $height, '');
-        $live = $lines->slice(max($committed, \count($lines) - $rows), min($liveCount, $rows));
+        $firstLiveLine = max($committed, \count($lines) - $rows);
+        $live = $lines->slice($firstLiveLine, min($liveCount, $rows));
         // Retained free rows belong above the live region, never below its footer.
         $start = $height - \count($live);
+        $this->committedLineCount = $committed;
+        $this->liveRowOffset = $start - $firstLiveLine;
         array_splice($frame, $start, \count($live), $live);
         $this->splitContentLineCount = [] === $live ? $visible : $height;
         foreach ($frame as $row => $line) {

@@ -37,6 +37,31 @@ use Symfony\Component\Tui\Widget\TextWidget;
 
 class RendererTest extends TestCase
 {
+    #[DataProvider('sharedTreeLayouts')]
+    public function testFreshBuffersFromAnotherRendererKeepDescendantsAligned(Direction $direction, bool $fill, int $expectedRow)
+    {
+        $root = new ContainerWidget();
+        $root->setStyle(new Style(direction: $direction, verticalAlign: VerticalAlign::Bottom));
+        $root->add(new TextWidget("A\nB\nC"));
+        $nested = new ContainerWidget();
+        $nested->expandVertically($fill);
+        $nested->add($text = new TextWidget('Z'));
+        $root->add($nested);
+        $first = new Renderer();
+        foreach ([$first, new Renderer(), $first] as $renderer) {
+            $lines = $renderer->renderFrame($root, 40, $expectedRow + 1);
+            $this->assertSame($expectedRow, $renderer->getWidgetRect($text)?->row);
+            $this->assertStringContainsString('Z', $lines->getLine($expectedRow));
+        }
+    }
+
+    public static function sharedTreeLayouts(): iterable
+    {
+        yield 'horizontal bottom alignment' => [Direction::Horizontal, false, 2];
+        yield 'vertical measured child' => [Direction::Vertical, false, 3];
+        yield 'vertical fill child' => [Direction::Vertical, true, 3];
+    }
+
     public function testRegionCacheDoesNotRetainAnInvalidatedWidgetsBuffer()
     {
         $renderer = new Renderer();

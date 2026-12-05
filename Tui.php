@@ -427,10 +427,20 @@ class Tui implements RenderRequestorInterface, TickRuntimeInterface
      * A widget's own render() reports the height of its content, not the row the layout gave it,
      * so it cannot place a pointer event. The renderer knows, and already exposes it; this is the
      * way through for a caller that only holds the Tui.
+     *
+     * With committed regions, the top row is mapped to displayed coordinates; dimensions
+     * remain unchanged. Rectangles are not clipped for scrolled-out, covered or clipped content
+     * and may have negative rows. Null means no layout rectangle, not viewport invisibility.
+     * Legacy and virtual-terminal coordinates are unchanged.
      */
     public function getWidgetRect(AbstractWidget $widget): ?WidgetRect
     {
-        return $this->renderer->getWidgetRect($widget);
+        if (null === $rect = $this->renderer->getWidgetRect($widget)) {
+            return null;
+        }
+        $row = $this->screenWriter->getDisplayedRow($rect->row);
+
+        return $row === $rect->row ? $rect : new WidgetRect($row, $rect->col, $rect->columns, $rect->rows);
     }
 
     /**
