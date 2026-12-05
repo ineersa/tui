@@ -57,6 +57,11 @@ abstract class AbstractWidget
     /**
      * Commit this widget and all rendered rows above it to terminal scrollback.
      *
+     * Flags are honored on widgets placed by ContainerWidget layout. Descendants
+     * rendered through WidgetContext::renderWidget() by a composite are ignored;
+     * flag the composite itself. Any overridden postRender() suppresses descendant
+     * region flags; flags on the post-processed widget itself still work.
+     *
      * @return $this
      */
     final public function finalize(bool $final = true): static
@@ -76,6 +81,11 @@ abstract class AbstractWidget
 
     /**
      * Let these live rows cover committed rows instead of pushing them into scrollback.
+     *
+     * Flags are honored on widgets placed by ContainerWidget layout. Descendants
+     * rendered through WidgetContext::renderWidget() by a composite are ignored;
+     * flag the composite itself. Any overridden postRender() suppresses descendant
+     * region flags; flags on the post-processed widget itself still work.
      *
      * @return $this
      */

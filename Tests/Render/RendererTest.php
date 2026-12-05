@@ -27,13 +27,88 @@ use Symfony\Component\Tui\Style\Style;
 use Symfony\Component\Tui\Style\StyleSheet;
 use Symfony\Component\Tui\Style\TextAlign;
 use Symfony\Component\Tui\Style\VerticalAlign;
+use Symfony\Component\Tui\Terminal\VirtualTerminal;
+use Symfony\Component\Tui\Tui;
 use Symfony\Component\Tui\Widget\AbstractWidget;
+use Symfony\Component\Tui\Widget\CollapsibleWidget;
 use Symfony\Component\Tui\Widget\ContainerWidget;
 use Symfony\Component\Tui\Widget\ParentInterface;
 use Symfony\Component\Tui\Widget\TextWidget;
 
 class RendererTest extends TestCase
 {
+    public function testRegionCacheMatchesTheExactRenderedBuffer()
+    {
+        $root = new ContainerWidget();
+        $root->add($final = (new TextWidget("one\ntwo\nthree"))->finalize());
+        $first = new Renderer();
+        $second = new Renderer();
+        $first->renderFrame($root, 40, 10);
+        $this->assertSame(3, $first->getCommittedLineCount());
+        $final->setText('short');
+        $second->renderFrame($root, 40, 10);
+        $this->assertCount(1, $first->renderFrame($root, 40, 10));
+        $this->assertSame(1, $first->getCommittedLineCount());
+    }
+
+    public function testOmittedHorizontalChildrenDoNotContributeRegions()
+    {
+        $root = new ContainerWidget();
+        $root->setStyle(new Style(direction: Direction::Horizontal));
+        $root->add(new TextWidget("A\nA"));
+        $root->add((new TextWidget("B\nB"))->finalize()->transient());
+        $renderer = new Renderer();
+        $renderer->renderFrame($root, 3, 10);
+        $this->assertSame(2, $renderer->getCommittedLineCount());
+        $renderer->renderFrame($root, 1, 10);
+        $this->assertSame(0, $renderer->getCommittedLineCount());
+        $this->assertSame(0, $renderer->getTransientRowCount());
+    }
+
+    public function testCompositeDescendantFlagsAreIgnoredEvenWithAnOldLayoutRect()
+    {
+        $renderer = new Renderer();
+        $tui = new Tui(terminal: new VirtualTerminal(40, 10), renderer: $renderer);
+        $tui->add($content = (new TextWidget('content'))->finalize()->transient());
+        $tui->requestRender();
+        $tui->processRender();
+        $this->assertSame(1, $renderer->getCommittedLineCount());
+        $tui->remove($content);
+        $composite = new CollapsibleWidget('Title', $content);
+        $composite->expand();
+        $tui->add($composite);
+        $tui->requestRender();
+        $tui->processRender();
+        $this->assertSame(0, $renderer->getCommittedLineCount());
+        $this->assertSame(0, $renderer->getTransientRowCount());
+        $composite->finalize();
+        $tui->requestRender();
+        $tui->processRender();
+        $this->assertSame(2, $renderer->getCommittedLineCount());
+    }
+
+    public function testPostRenderOverridesSuppressDescendantFlagsButNotTheirOwn()
+    {
+        $root = new class extends ContainerWidget {
+            public function postRender(array $lines, RenderContext $context): array
+            {
+                return ['banner', ...$lines];
+            }
+        };
+        $root->add((new TextWidget('final'))->finalize()->transient());
+        $renderer = new Renderer();
+        $renderer->renderFrame($root, 40, 10);
+        $this->assertSame(0, $renderer->getCommittedLineCount());
+        $this->assertSame(0, $renderer->getTransientRowCount());
+        $root->transient();
+        $renderer->renderFrame($root, 40, 10);
+        $this->assertSame(2, $renderer->getTransientRowCount());
+        $root->finalize();
+        $renderer->renderFrame($root, 40, 10);
+        $this->assertSame(2, $renderer->getCommittedLineCount());
+        $this->assertSame(0, $renderer->getTransientRowCount());
+    }
+
     public function testRegionCountsSurviveCachedSubtreesAndTheirMovement()
     {
         $renderer = new Renderer();
@@ -104,6 +179,7 @@ class RendererTest extends TestCase
         $final->empty = true;
         $final->invalidate();
         $renderer->renderFrame($root, 40, 10);
+        $this->assertNull($renderer->getWidgetRect($final));
         $this->assertSame(0, $renderer->getCommittedLineCount());
         $this->assertSame(0, $renderer->getTransientRowCount());
     }

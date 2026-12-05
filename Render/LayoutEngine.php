@@ -183,8 +183,7 @@ final class LayoutEngine
 
                 if (0 === \count($childLines)) {
                     if ($hasPositionStack) {
-                        [$parentAbsRow, $parentAbsCol] = $this->positionTracker->currentOffset();
-                        $this->positionTracker->setWidgetRect($child, new WidgetRect($parentAbsRow + $lineCount, $parentAbsCol, $columns, 0));
+                        $this->positionTracker->removeWidgetRect($child);
                     }
                     continue;
                 }
@@ -255,6 +254,11 @@ final class LayoutEngine
             $maxChildren = 1;
         }
         if ($count > $maxChildren) {
+            if ($this->positionTracker->isActive()) {
+                foreach (\array_slice($children, $maxChildren) as $child) {
+                    $this->positionTracker->removeWidgetRect($child);
+                }
+            }
             $children = \array_slice($children, 0, $maxChildren);
             $count = $maxChildren;
         }

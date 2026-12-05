@@ -95,6 +95,14 @@ final class PositionTracker
     }
 
     /**
+     * Forget the placement of a child omitted by the current layout.
+     */
+    public function removeWidgetRect(AbstractWidget $widget): void
+    {
+        unset($this->widgetPositions[$widget]);
+    }
+
+    /**
      * Move a previously tracked widget and its descendants to a new position.
      */
     public function moveSubtree(AbstractWidget $widget, WidgetRect $rect): bool

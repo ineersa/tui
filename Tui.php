@@ -468,6 +468,7 @@ class Tui implements RenderRequestorInterface, TickRuntimeInterface
      * When the content exceeds the viewport, the viewport normally shows
      * the bottom portion. A positive scroll offset shifts the viewport
      * up by that many lines.
+     * Scroll offsets are not supported with committed regions and must be zero.
      */
     public function setScrollOffset(int $offset): void
     {

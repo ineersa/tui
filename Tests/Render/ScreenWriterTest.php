@@ -161,6 +161,42 @@ class ScreenWriterTest extends TestCase
         $writer->setScrollOffset(1);
     }
 
+    public function testSplitActivationDoesNotMistakeUnknownRowsForBlankRows()
+    {
+        $screen = new ScreenBuffer(40, 4);
+        $terminal = $this->createStub(TerminalInterface::class);
+        $terminal->method('getColumns')->willReturn(40);
+        $terminal->method('getRows')->willReturn(4);
+        $terminal->method('isVirtual')->willReturn(false);
+        $terminal->method('write')->willReturnCallback($screen->write(...));
+        $writer = new ScreenWriter($terminal);
+        $writer->writeFrame(new ArrayLineBuffer(['A', 'B', 'C', 'D']));
+        $writer->writeFrame(new ArrayLineBuffer(['A', 'B', '', 'D', 'E']), 5);
+        $this->assertSame(['B', '', 'D', 'E'], array_map('rtrim', $screen->getLines()));
+        $this->assertSame(['A'], array_map('rtrim', $screen->getScrollback()));
+        $writer->writeFrame(new ArrayLineBuffer(['A', 'B', '', 'D', 'E', 'F', 'G']), 7);
+        $this->assertSame(['D', 'E', 'F', 'G'], array_map('rtrim', $screen->getLines()));
+        $this->assertSame(['A', 'B', ''], array_map('rtrim', $screen->getScrollback()));
+    }
+
+    public function testSplitActivationAfterLegacyShrinkKeepsTheLastLiveCursorRow()
+    {
+        $screen = new ScreenBuffer(40, 4);
+        $terminal = $this->createStub(TerminalInterface::class);
+        $terminal->method('getColumns')->willReturn(40);
+        $terminal->method('getRows')->willReturn(4);
+        $terminal->method('isVirtual')->willReturn(false);
+        $terminal->method('write')->willReturnCallback($screen->write(...));
+        $writer = new ScreenWriter($terminal);
+        $writer->writeFrame(new ArrayLineBuffer(['A', 'B', 'C', 'D', 'E', 'F', 'G']));
+        $writer->writeFrame(new ArrayLineBuffer(['A', 'B', 'C']));
+        $history = $screen->getScrollback();
+        $writer->writeFrame(new ArrayLineBuffer(['A', 'L1', 'L2', 'L3', 'L4'.AnsiUtils::cursorMarker()]), 1);
+        $this->assertSame(['L1', 'L2', 'L3', 'L4'], array_map('rtrim', $screen->getLines()));
+        $this->assertSame($history, $screen->getScrollback());
+        $this->assertSame(['line_count' => 4, 'cursor_row' => 3], $writer->getState());
+    }
+
     public function testVirtualTerminalIgnoresRegionsByteForByte()
     {
         $legacy = new VirtualTerminal(40, 8);

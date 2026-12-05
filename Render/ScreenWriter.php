@@ -258,7 +258,9 @@ final class ScreenWriter
         $columns = $this->terminal->getColumns();
         $liveCount = \count($lines) - $committed;
         $buffer = "\x1b[?2026h\x1b[?25l";
-        $screen = $this->previousLines?->toArray() ?? [];
+        // On activation surviving legacy rows are unknown, not blank. Only
+        // rows exposed at the bottom by a subsequent scroll are known blank.
+        $screen = array_pad($this->previousLines?->toArray() ?? [], $rows, null);
 
         if (0 !== $this->previousWidth && $this->previousWidth !== $columns) {
             $buffer .= "\x1b[2J\x1b[3J\x1b[H";
@@ -271,7 +273,7 @@ final class ScreenWriter
 
         // Grow from the original cursor row. Until we own a full screen this
         // can move shell output, but no application row, into scrollback.
-        $height = min($rows, max($this->maxLinesRendered, $committed - $this->scrollbackLineCount + min($liveCount, $rows)));
+        $height = min($rows, max($this->maxLinesRendered, max(0, $committed - $this->scrollbackLineCount) + min($liveCount, $rows)));
         if ($height > $this->maxLinesRendered) {
             $bottom = max(0, $this->maxLinesRendered - 1);
             $buffer .= $this->moveToRow($bottom);
