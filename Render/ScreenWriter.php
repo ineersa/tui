@@ -50,7 +50,7 @@ final class ScreenWriter
     private bool $scrollbackMatchesLines = false;
     private bool $showHardwareCursor = true;
     private int $scrollOffset = 0;
-    private bool $splitRegions = false;
+    private readonly bool $committedRegions;
     private int $splitContentLineCount = 0;
 
     /** @var array{row: int, col: int, shape: int}|null */
@@ -60,8 +60,10 @@ final class ScreenWriter
     public function __construct(
         private readonly TerminalInterface $terminal,
         ?LineBufferDiffer $lineBufferDiffer = null,
+        bool $committedRegions = false,
     ) {
         $this->lineBufferDiffer = $lineBufferDiffer ?? new LineBufferDiffer();
+        $this->committedRegions = $committedRegions && !$terminal->isVirtual();
     }
 
     public function setShowHardwareCursor(bool $enabled): void
@@ -87,7 +89,7 @@ final class ScreenWriter
      */
     public function setScrollOffset(int $offset): void
     {
-        if ($this->splitRegions && $offset > 0) {
+        if ($this->committedRegions && 0 !== $offset) {
             throw new LogicException('Scroll offsets are not supported with committed regions.');
         }
 
@@ -107,25 +109,7 @@ final class ScreenWriter
 
     public function writeFrame(LineBufferInterface $lines, int $committedLineCount = 0, int $transientRowCount = 0): void
     {
-        if (!$this->terminal->isVirtual() && ($this->splitRegions || $committedLineCount > 0 || $transientRowCount > 0)) {
-            if ($this->scrollOffset > 0) {
-                throw new LogicException('Scroll offsets are not supported with committed regions.');
-            }
-            if (!$this->splitRegions) {
-                // Legacy history can contain an older streamed prefix or stale
-                // rows left by a shrink. It is reusable only if it still matches.
-                if ($this->scrollbackLineCount > 0) {
-                    $changed = null === $this->previousLines ? null : $this->lineBufferDiffer->findChangedRange($lines, $this->previousLines);
-                    if (!$this->scrollbackMatchesLines || null === $this->previousLines || (null !== $changed && $changed['first'] < $this->scrollbackLineCount)) {
-                        $this->reset();
-                    }
-                }
-                $top = max(0, $this->maxLinesRendered - $this->terminal->getRows());
-                $this->hardwareCursorRow -= $top;
-                $this->maxLinesRendered -= $top;
-                $this->previousLines = null;
-                $this->splitRegions = true;
-            }
+        if ($this->committedRegions) {
             $this->writeSplitFrame($lines, $committedLineCount, $transientRowCount);
 
             return;
@@ -187,7 +171,7 @@ final class ScreenWriter
      */
     public function followTermuxHeightChange(int $previousRows, int $rows): void
     {
-        if ($this->splitRegions) {
+        if ($this->committedRegions) {
             $this->reset();
 
             return;
@@ -253,7 +237,7 @@ final class ScreenWriter
     public function getState(): array
     {
         return [
-            'line_count' => null === $this->previousLines ? 0 : ($this->splitRegions ? $this->splitContentLineCount : \count($this->previousLines)),
+            'line_count' => null === $this->previousLines ? 0 : ($this->committedRegions ? $this->splitContentLineCount : \count($this->previousLines)),
             'cursor_row' => $this->hardwareCursorRow,
         ];
     }
@@ -268,9 +252,7 @@ final class ScreenWriter
         $columns = $this->terminal->getColumns();
         $liveCount = \count($lines) - $committed;
         $buffer = "\x1b[?2026h\x1b[?25l";
-        // On activation surviving legacy rows are unknown, not blank. Only
-        // rows exposed at the bottom by a subsequent scroll are known blank.
-        $screen = array_pad($this->previousLines?->toArray() ?? [], $rows, null);
+        $screen = $this->previousLines?->toArray() ?? [];
 
         // A shortened prefix invalidates the old scrollback offset: replay it
         // so newly committed lines are not hidden behind that obsolete offset.
@@ -320,6 +302,9 @@ final class ScreenWriter
             if (($screen[$row] ?? null) !== $line) {
                 $buffer .= $this->moveToRow($row)."\r\x1b[2K".$this->prepareLine($line);
             }
+        }
+        if (0 === $this->splitContentLineCount) {
+            $buffer .= $this->moveToRow(0)."\r";
         }
         $this->terminal->write($buffer);
         $this->previousLines = new ArrayLineBuffer($frame);

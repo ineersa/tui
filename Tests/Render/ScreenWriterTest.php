@@ -32,6 +32,53 @@ class ScreenWriterTest extends TestCase
     private const HIDE_CURSOR = "\x1b[?25l";
     private const SHOW_CURSOR = "\x1b[?25h";
 
+    public function testModeOffIgnoresRegionCountsByteForByte()
+    {
+        $outputs = ['', ''];
+        $writers = [];
+        for ($i = 0; $i < 2; ++$i) {
+            $terminal = $this->createStub(TerminalInterface::class);
+            $terminal->method('getColumns')->willReturn(40);
+            $terminal->method('getRows')->willReturn(8);
+            $terminal->method('isVirtual')->willReturn(false);
+            $terminal->method('write')->willReturnCallback(static function (string $data) use (&$outputs, $i): void {
+                $outputs[$i] .= $data;
+            });
+            $writers[] = new ScreenWriter($terminal);
+        }
+        foreach (self::splitFrames() as [$committed, $live, $transient]) {
+            $outputs = ['', ''];
+            $frame = new ArrayLineBuffer([...$committed, ...$live]);
+            $writers[0]->writeFrame($frame);
+            $writers[1]->writeFrame($frame, \count($committed), $transient);
+            $this->assertSame($outputs[0], $outputs[1]);
+        }
+    }
+
+    public function testCommittedModeStartsWithZeroCommittedRowsAndPreservesShellHistory()
+    {
+        $screen = new ScreenBuffer(40, 4);
+        $screen->write("SHELL\r\n");
+        $output = '';
+        $terminal = $this->createStub(TerminalInterface::class);
+        $terminal->method('getColumns')->willReturn(40);
+        $terminal->method('getRows')->willReturn(4);
+        $terminal->method('isVirtual')->willReturn(false);
+        $terminal->method('write')->willReturnCallback(static function (string $data) use ($screen, &$output): void {
+            $screen->write($data);
+            $output .= $data;
+        });
+        $writer = new ScreenWriter($terminal, committedRegions: true);
+        $writer->writeFrame(new ArrayLineBuffer(['old A', 'B', 'C', 'D', 'live']));
+        $this->assertSame(['SHELL'], array_map('rtrim', $screen->getScrollback()));
+        $this->assertSame(['B', 'C', 'D', 'live'], array_map('rtrim', $screen->getLines()));
+        $writer->writeFrame(new ArrayLineBuffer(['new A', 'B', 'C', 'D', 'live']), 4);
+        $this->assertSame(['SHELL', 'new A'], array_map('rtrim', $screen->getScrollback()));
+        $this->assertSame(['B', 'C', 'D', 'live'], array_map('rtrim', $screen->getLines()));
+        $this->assertStringNotContainsString("\x1b[2J", $output);
+        $this->assertStringNotContainsString("\x1b[3J", $output);
+    }
+
     public function testCommittedAndLiveRegions()
     {
         $screen = new ScreenBuffer(40, 8);
@@ -44,7 +91,7 @@ class ScreenWriterTest extends TestCase
             $screen->write($data);
             $output .= $data;
         });
-        $writer = new ScreenWriter($terminal);
+        $writer = new ScreenWriter($terminal, committedRegions: true);
         $scrolled = 0;
         foreach (self::splitFrames() as $name => [$committed, $live, $transient]) {
             $output = '';
@@ -72,7 +119,7 @@ class ScreenWriterTest extends TestCase
             $terminal->method('getRows')->willReturn(8);
             $terminal->method('isVirtual')->willReturn(false);
             $terminal->method('write')->willReturnCallback($screen->write(...));
-            $writer = new ScreenWriter($terminal);
+            $writer = new ScreenWriter($terminal, committedRegions: true);
             for ($height = 2; $height <= 8; ++$height) {
                 $lines = array_map(static fn (int $i): string => 'row'.$i, range(1, $height));
                 $writer->writeFrame(new ArrayLineBuffer($lines), $growLive ? 1 : $height - 1);
@@ -96,7 +143,7 @@ class ScreenWriterTest extends TestCase
                 $screen->write($data);
                 $output .= $data;
             });
-            $writer = new ScreenWriter($terminal);
+            $writer = new ScreenWriter($terminal, committedRegions: true);
             $committed = array_map(static fn (int $i): string => 'T'.$i, range(1, 20));
             $writer->writeFrame(new ArrayLineBuffer([...$committed, 'card1', 'card2', 'card3', 'input', 'footer']), 20);
             $live = ['input', ...array_fill(0, $transient, 'popup'), 'footer'];
@@ -133,7 +180,7 @@ class ScreenWriterTest extends TestCase
             $screen->write($data);
             $output .= $data;
         });
-        $writer = new ScreenWriter($terminal);
+        $writer = new ScreenWriter($terminal, committedRegions: true);
         $marker = AnsiUtils::cursorMarker();
         $writer->writeFrame(new ArrayLineBuffer(['A', 'B', 'C', 'D'.$marker, 'input', 'footer']), 4);
         $this->assertStringNotContainsString(' q', $output);
@@ -149,81 +196,23 @@ class ScreenWriterTest extends TestCase
         $this->assertSame(['B', 'C', 'D', 'input', 'footer'], array_map('rtrim', $screen->getLines()));
     }
 
-    public function testSplitRegionsRejectScrollOffsets()
+    #[DataProvider('nonzeroScrollOffsets')]
+    public function testSplitRegionsRejectScrollOffsets(int $offset)
     {
         $terminal = $this->createStub(TerminalInterface::class);
         $terminal->method('getColumns')->willReturn(40);
         $terminal->method('getRows')->willReturn(5);
         $terminal->method('isVirtual')->willReturn(false);
-        $writer = new ScreenWriter($terminal);
+        $writer = new ScreenWriter($terminal, committedRegions: true);
         $writer->writeFrame(new ArrayLineBuffer(['final', 'live']), 1);
         $this->expectException(LogicException::class);
-        $writer->setScrollOffset(1);
+        $writer->setScrollOffset($offset);
     }
 
-    public function testSplitActivationDoesNotMistakeUnknownRowsForBlankRows()
+    public static function nonzeroScrollOffsets(): iterable
     {
-        $screen = new ScreenBuffer(40, 4);
-        $terminal = $this->createStub(TerminalInterface::class);
-        $terminal->method('getColumns')->willReturn(40);
-        $terminal->method('getRows')->willReturn(4);
-        $terminal->method('isVirtual')->willReturn(false);
-        $terminal->method('write')->willReturnCallback($screen->write(...));
-        $writer = new ScreenWriter($terminal);
-        $writer->writeFrame(new ArrayLineBuffer(['A', 'B', 'C', 'D']));
-        $writer->writeFrame(new ArrayLineBuffer(['A', 'B', '', 'D', 'E']), 5);
-        $this->assertSame(['B', '', 'D', 'E'], array_map('rtrim', $screen->getLines()));
-        $this->assertSame(['A'], array_map('rtrim', $screen->getScrollback()));
-        $writer->writeFrame(new ArrayLineBuffer(['A', 'B', '', 'D', 'E', 'F', 'G']), 7);
-        $this->assertSame(['D', 'E', 'F', 'G'], array_map('rtrim', $screen->getLines()));
-        $this->assertSame(['A', 'B', ''], array_map('rtrim', $screen->getScrollback()));
-    }
-
-    public function testSplitActivationAfterLegacyShrinkKeepsTheLastLiveCursorRow()
-    {
-        $screen = new ScreenBuffer(40, 4);
-        $terminal = $this->createStub(TerminalInterface::class);
-        $terminal->method('getColumns')->willReturn(40);
-        $terminal->method('getRows')->willReturn(4);
-        $terminal->method('isVirtual')->willReturn(false);
-        $terminal->method('write')->willReturnCallback($screen->write(...));
-        $writer = new ScreenWriter($terminal);
-        $writer->writeFrame(new ArrayLineBuffer(['A', 'B', 'C', 'D', 'E', 'F', 'G']));
-        $writer->writeFrame(new ArrayLineBuffer(['A', 'B', 'C']));
-        $writer->writeFrame(new ArrayLineBuffer(['A', 'L1', 'L2', 'L3', 'L4'.AnsiUtils::cursorMarker()]), 1);
-        $this->assertSame(['L1', 'L2', 'L3', 'L4'], array_map('rtrim', $screen->getLines()));
-        $this->assertSame(['A'], array_map('rtrim', $screen->getScrollback()));
-        $this->assertSame(['line_count' => 4, 'cursor_row' => 3], $writer->getState());
-    }
-
-    #[DataProvider('staleLegacyPrefixes')]
-    public function testActivationReplaysStaleLegacyScrollback(array $legacyFrames, array $frame, int $committed, array $history, array $visible)
-    {
-        $screen = new ScreenBuffer(40, 4);
-        $output = '';
-        $terminal = $this->createStub(TerminalInterface::class);
-        $terminal->method('getColumns')->willReturn(40);
-        $terminal->method('getRows')->willReturn(4);
-        $terminal->method('isVirtual')->willReturn(false);
-        $terminal->method('write')->willReturnCallback(static function (string $data) use ($screen, &$output): void {
-            $screen->write($data);
-            $output .= $data;
-        });
-        $writer = new ScreenWriter($terminal);
-        foreach ($legacyFrames as $legacy) {
-            $writer->writeFrame(new ArrayLineBuffer($legacy));
-        }
-        $output = '';
-        $writer->writeFrame(new ArrayLineBuffer($frame), $committed);
-        $this->assertStringContainsString(self::CLEAR_SCREEN, $output);
-        $this->assertSame($history, array_map('rtrim', $screen->getScrollback()));
-        $this->assertSame($visible, array_map('rtrim', $screen->getLines()));
-    }
-
-    public static function staleLegacyPrefixes(): iterable
-    {
-        yield 'final text changed above viewport' => [[['old A', 'B', 'C', 'D', 'live']], ['new A', 'B', 'C', 'D', 'live'], 4, ['new A'], ['B', 'C', 'D', 'live']];
-        yield 'legacy shrink left removed suffix' => [[['A', 'B', 'C', 'D', 'E', 'F', 'G'], ['A', 'B', 'D']], ['A', 'B', 'D'], 3, [], ['A', 'B', 'D', '']];
+        yield [1];
+        yield [-1];
     }
 
     public function testShortenedCommittedPrefixReplaysBeforeNewCommits()
@@ -239,7 +228,7 @@ class ScreenWriterTest extends TestCase
                 $screen->write($data);
                 $output .= $data;
             });
-            $writer = new ScreenWriter($terminal);
+            $writer = new ScreenWriter($terminal, committedRegions: true);
             $writer->writeFrame(new ArrayLineBuffer(['A', 'B', 'C', 'D', 'E', 'F', 'footer']), 6);
             $this->assertSame(['A', 'B', 'C'], array_map('rtrim', $screen->getScrollback()));
             $output = '';
@@ -261,7 +250,7 @@ class ScreenWriterTest extends TestCase
         $legacy = new VirtualTerminal(40, 8);
         $flagged = new VirtualTerminal(40, 8);
         $legacyWriter = new ScreenWriter($legacy);
-        $flaggedWriter = new ScreenWriter($flagged);
+        $flaggedWriter = new ScreenWriter($flagged, committedRegions: true);
         foreach (self::splitFrames() as [$committed, $live, $transient]) {
             $lines = new ArrayLineBuffer([...$committed, ...$live]);
             $legacyWriter->writeFrame($lines);

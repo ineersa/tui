@@ -76,6 +76,49 @@ class RendererTest extends TestCase
         yield 'middle' => [[false, true, false], 2];
     }
 
+    public function testBoundariesUsePlacementsBeforeHooksChangeVisibility()
+    {
+        $root = new ContainerWidget();
+        $head = new class extends AbstractWidget {
+            public ?TextWidget $show = null;
+
+            public function beforeRender(): void
+            {
+                $this->show?->setStyle(new Style(hidden: false));
+            }
+
+            public function render(RenderContext $context): array
+            {
+                return ['head'];
+            }
+        };
+        $root->add($head);
+        $root->add($final = new TextWidget('final'));
+        $root->add(new TextWidget('editor'));
+        $renderer = new Renderer();
+        $renderer->renderFrame($root, 40, 10);
+        $final->finalize()->setStyle(new Style(hidden: true));
+        $head->show = $final;
+        $lines = $renderer->renderFrame($root, 40, 10);
+        $this->assertSame(['head', 'editor'], array_map('rtrim', $lines->toArray()));
+        $this->assertSame(0, $renderer->getCommittedLineCount());
+    }
+
+    public function testEmptyNestedHorizontalLayoutForgetsDescendants()
+    {
+        $root = new ContainerWidget();
+        $horizontal = new ContainerWidget();
+        $horizontal->setStyle(new Style(direction: Direction::Horizontal));
+        $horizontal->add($child = (new TextWidget('A'))->finalize());
+        $root->add($horizontal);
+        $renderer = new Renderer();
+        $renderer->renderFrame($root, 40, 10);
+        $child->setText('');
+        $renderer->renderFrame($root, 40, 10);
+        $this->assertNull($renderer->getWidgetRect($horizontal));
+        $this->assertNull($renderer->getWidgetRect($child));
+    }
+
     public function testEmptyHorizontalLayoutForgetsChildRegions()
     {
         $root = new ContainerWidget();

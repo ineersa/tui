@@ -88,8 +88,9 @@ class Tui implements RenderRequestorInterface, TickRuntimeInterface
     private ?Suspension $runSuspension = null;
 
     /**
-     * @param Renderer|null                 $renderer        @internal Override the default renderer; framework-internal use only
-     * @param EventDispatcherInterface|null $eventDispatcher Reference dispatcher; the terminal must use the same instance
+     * @param Renderer|null                 $renderer         @internal Override the default renderer; framework-internal use only
+     * @param EventDispatcherInterface|null $eventDispatcher  Reference dispatcher; the terminal must use the same instance
+     * @param bool                          $committedRegions Enable committed/live rendering from the first frame on non-virtual terminals; cannot be changed later
      */
     public function __construct(
         ?StyleSheet $styleSheet = null,
@@ -98,6 +99,7 @@ class Tui implements RenderRequestorInterface, TickRuntimeInterface
         ?FontRegistry $fontRegistry = null,
         ?Renderer $renderer = null,
         ?EventDispatcherInterface $eventDispatcher = null,
+        bool $committedRegions = false,
     ) {
         $this->eventDispatcher = $eventDispatcher ?? $terminal?->getEventDispatcher() ?? new EventDispatcher();
         $this->terminal = $terminal ?? new Terminal($this->eventDispatcher);
@@ -109,7 +111,7 @@ class Tui implements RenderRequestorInterface, TickRuntimeInterface
         $this->root = new ContainerWidget();
         $this->root->expandVertically(true);
         $this->renderer = $renderer ?? new Renderer($styleSheet, $fontRegistry);
-        $this->screenWriter = new ScreenWriter($this->terminal);
+        $this->screenWriter = new ScreenWriter($this->terminal, committedRegions: $committedRegions);
 
         // Share the KeyParser so Kitty protocol state is consistent
         $this->focusManager = new FocusManager(

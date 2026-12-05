@@ -57,6 +57,9 @@ abstract class AbstractWidget
     /**
      * Commit this widget and all rendered rows above it to terminal scrollback.
      *
+     * Takes effect only when the application constructs Tui with committedRegions: true.
+     * Virtual terminals always use the legacy renderer.
+     *
      * Flags are honored on widgets placed by ContainerWidget layout. Descendants
      * rendered through WidgetContext::renderWidget() by a composite are ignored;
      * flag the composite itself. Any overridden postRender() suppresses descendant
@@ -81,6 +84,9 @@ abstract class AbstractWidget
 
     /**
      * Let these live rows cover committed rows instead of pushing them into scrollback.
+     *
+     * Takes effect only when the application constructs Tui with committedRegions: true.
+     * Virtual terminals always use the legacy renderer.
      *
      * Flags are honored on widgets placed by ContainerWidget layout. Descendants
      * rendered through WidgetContext::renderWidget() by a composite are ignored;

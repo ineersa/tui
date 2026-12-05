@@ -36,6 +36,31 @@ use Symfony\Component\Tui\Widget\TextWidget;
 
 class TuiTest extends TestCase
 {
+    public function testFlagsDoNotChangeOutputWhenCommittedRegionsAreDisabled()
+    {
+        $outputs = ['', ''];
+        foreach ([false, true] as $index => $flagged) {
+            $terminal = $this->createStub(TerminalInterface::class);
+            $terminal->method('getEventDispatcher')->willReturn(new EventDispatcher());
+            $terminal->method('getColumns')->willReturn(40);
+            $terminal->method('getRows')->willReturn(5);
+            $terminal->method('isVirtual')->willReturn(false);
+            $terminal->method('write')->willReturnCallback(static function (string $data) use (&$outputs, $index): void {
+                $outputs[$index] .= $data;
+            });
+            $tui = new Tui(terminal: $terminal);
+            $tui->add((new TextWidget("A\nB\nC\nD"))->finalize($flagged));
+            $tui->add($popup = (new TextWidget("P1\nP2\nP3"))->transient($flagged));
+            $tui->add(new TextWidget('footer'));
+            $tui->requestRender();
+            $tui->processRender();
+            $popup->setText('P1');
+            $tui->requestRender();
+            $tui->processRender();
+        }
+        $this->assertSame($outputs[0], $outputs[1]);
+    }
+
     public function testHorizontalFinalSiblingsCommitTheEntireHeight()
     {
         [$tui, $screen] = $this->createScreenTui(3);
@@ -68,13 +93,19 @@ class TuiTest extends TestCase
         }
     }
 
-    public function testTransientChildGapDoesNotPushCommittedRows()
+    #[DataProvider('popupWrappers')]
+    public function testTransientChildGapDoesNotPushCommittedRows(bool $wrapped)
     {
         [$tui, $screen] = $this->createScreenTui(5);
         $container = new ContainerWidget();
         $container->setStyle(new Style(gap: 1));
         $container->add((new TextWidget("A\nB\nC"))->finalize());
-        $container->add($popup = (new TextWidget('popup'))->transient());
+        $popup = (new TextWidget('popup'))->transient();
+        $wrapper = new ContainerWidget();
+        if ($wrapped) {
+            $wrapper->add($popup);
+        }
+        $container->add($wrapped ? $wrapper : $popup);
         $container->add(new TextWidget('footer'));
         $tui->add($container);
         foreach ([true, false, true] as $hidden) {
@@ -84,6 +115,27 @@ class TuiTest extends TestCase
             $this->assertSame([], $screen->getScrollback());
             $this->assertSame($hidden ? ['A', 'B', 'C', '', 'footer'] : ['A', '', 'popup', '', 'footer'], array_map('rtrim', $screen->getLines()));
         }
+    }
+
+    public static function popupWrappers(): iterable
+    {
+        yield 'direct' => [false];
+        yield 'nested' => [true];
+    }
+
+    public function testStopAfterAllTransientContentVanishesReturnsToOrigin()
+    {
+        [$tui, $screen] = $this->createScreenTui(4);
+        $tui->add($popup = (new TextWidget("P1\nP2\nP3\nP4"))->transient());
+        $tui->requestRender();
+        $tui->processRender();
+        $popup->setStyle(new Style(hidden: true));
+        $tui->requestRender();
+        $tui->processRender();
+        $tui->stop();
+        $screen->write('SHELL');
+        $this->assertSame(['SHELL', '', '', ''], array_map('rtrim', $screen->getLines()));
+        $this->assertSame([], $screen->getScrollback());
     }
 
     public function testStopUsesContentEndRatherThanRetainedEraseHeight()
@@ -113,7 +165,7 @@ class TuiTest extends TestCase
         $terminal->method('isVirtual')->willReturn(false);
         $terminal->method('write')->willReturnCallback($screen->write(...));
 
-        return [new Tui(terminal: $terminal), $screen];
+        return [new Tui(terminal: $terminal, committedRegions: true), $screen];
     }
 
     public function testProcessRenderPassesWidgetRegionsToTheWriter()
@@ -125,7 +177,7 @@ class TuiTest extends TestCase
         $terminal->method('getRows')->willReturn(5);
         $terminal->method('isVirtual')->willReturn(false);
         $terminal->method('write')->willReturnCallback($screen->write(...));
-        $tui = new Tui(terminal: $terminal);
+        $tui = new Tui(terminal: $terminal, committedRegions: true);
         $tui->add((new TextWidget("A\nB\nC\nD"))->finalize());
         $tui->add($popup = (new TextWidget('popup'))->transient());
         $tui->add(new TextWidget('footer'));

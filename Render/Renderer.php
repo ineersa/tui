@@ -21,6 +21,7 @@ use Symfony\Component\Tui\Style\StyleSheet;
 use Symfony\Component\Tui\Widget\AbstractWidget;
 use Symfony\Component\Tui\Widget\ContainerWidget;
 use Symfony\Component\Tui\Widget\Figlet\FontRegistry;
+use Symfony\Component\Tui\Widget\VerticallyExpandableInterface;
 
 /**
  * Renders the widget tree with style resolution, layout, and chrome.
@@ -134,13 +135,7 @@ final class Renderer implements WidgetRendererInterface
         $this->positionTracker->setWidgetRect($root, new WidgetRect(0, 0, $columns, \count($result)));
 
         [, $this->committedLineCount, $transient] = $this->regionCache[$root];
-        $this->transientRowCount = 0;
-        usort($transient, static fn (array $a, array $b): int => $a[0] <=> $b[0]);
-        $end = $this->committedLineCount;
-        foreach ($transient as [$first, $last]) {
-            $this->transientRowCount += max(0, $last - max($first, $end));
-            $end = max($end, $last);
-        }
+        $this->transientRowCount = $this->countTransientRows($transient, $this->committedLineCount);
 
         return $result;
     }
@@ -218,11 +213,17 @@ final class Renderer implements WidgetRendererInterface
             $previousPlaced = false;
             $lastingSeen = false;
             foreach ($widget->all() as $child) {
-                if ($this->resolveStyle($child)->getHidden() || null === $rect = $this->positionTracker->getWidgetRect($child)) {
+                if (!$this->positionTracker->wasPlaced($child) || null === $rect = $this->positionTracker->getWidgetRect($child)) {
                     continue;
                 }
                 [, $childCommitted, $childTransient] = $this->regionCache[$child] ?? [null, 0, []];
                 $offset = $rect->row - $origin;
+                $transientChild = $child->isTransient();
+                // A plain wrapper that consists entirely of transient rows also
+                // disappears with them. Fill-expanded wrappers still occupy space.
+                if (!$transientChild && 0 === $childCommitted && $rect->rows > 0 && (!$child instanceof VerticallyExpandableInterface || !$child->isVerticallyExpanded())) {
+                    $transientChild = $this->countTransientRows($childTransient) === $rect->rows;
+                }
                 if ($child->isFinal() && $rect->rows > 0) {
                     $childCommitted = $rect->rows;
                 }
@@ -232,11 +233,11 @@ final class Renderer implements WidgetRendererInterface
                 // Removing a transient child also removes one vertical gap.
                 // Before the first lasting child, that is the following gap;
                 // afterwards it is the gap immediately preceding the child.
-                if ($gap > 0 && $previousPlaced && ($child->isTransient() || !$lastingSeen)) {
+                if ($gap > 0 && $previousPlaced && ($transientChild || !$lastingSeen)) {
                     $transient[] = [max(0, $offset - $gap), min($height, $offset)];
                 }
                 $previousPlaced = true;
-                $lastingSeen = $lastingSeen || !$child->isTransient();
+                $lastingSeen = $lastingSeen || !$transientChild;
                 if ($child->isTransient()) {
                     $childTransient = [[0, $rect->rows]];
                 }
@@ -250,6 +251,22 @@ final class Renderer implements WidgetRendererInterface
             }
         }
         $this->regionCache[$widget] = [$lines, $widget->isFinal() ? $height : $committed, $widget->isTransient() ? [[0, $height]] : $transient];
+    }
+
+    /**
+     * @param list<array{int, int}> $regions
+     */
+    private function countTransientRows(array $regions, int $committed = 0): int
+    {
+        usort($regions, static fn (array $a, array $b): int => $a[0] <=> $b[0]);
+        $count = 0;
+        $end = $committed;
+        foreach ($regions as [$first, $last]) {
+            $count += max(0, $last - max($first, $end));
+            $end = max($end, $last);
+        }
+
+        return $count;
     }
 
     public function resolveStyle(AbstractWidget $widget): Style
