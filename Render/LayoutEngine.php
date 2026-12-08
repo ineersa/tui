@@ -44,15 +44,15 @@ final class LayoutEngine
     /**
      * Layout children based on direction.
      *
-     * @param AbstractWidget[] $children
+     * @param AbstractWidget[] $children the children still to lay out, after those of $prefix
      */
-    public function layout(array $children, int $columns, int $rows, int $gap, Direction $direction, ?string $gapLine = null, ?VerticalAlign $verticalAlign = null): LineBufferInterface
+    public function layout(array $children, int $columns, int $rows, int $gap, Direction $direction, ?string $gapLine = null, ?VerticalAlign $verticalAlign = null, ?SkippedPrefix $prefix = null): LineBufferInterface
     {
         if (Direction::Horizontal === $direction) {
             return $this->layoutHorizontal($children, $columns, $rows, $gap, $verticalAlign);
         }
 
-        return $this->layoutVertical($children, $columns, $rows, $gap, $gapLine);
+        return $this->layoutVertical($children, $columns, $rows, $gap, $gapLine, $prefix);
     }
 
     /**
@@ -100,11 +100,11 @@ final class LayoutEngine
     /**
      * Layout children vertically with gap and fill support.
      *
-     * @param AbstractWidget[] $children
+     * @param AbstractWidget[] $children the children after those of $prefix
      */
-    private function layoutVertical(array $children, int $columns, int $rows, int $gap, ?string $gapLine = null): LineBufferInterface
+    private function layoutVertical(array $children, int $columns, int $rows, int $gap, ?string $gapLine = null, ?SkippedPrefix $prefix = null): LineBufferInterface
     {
-        if (!$children) {
+        if (!$children && null === $prefix) {
             return new ArrayLineBuffer([]);
         }
 
@@ -114,8 +114,20 @@ final class LayoutEngine
         $gapLines = new ArrayLineBuffer($gap > 0 ? array_fill(0, $gap, $gapLine) : []);
         $first = true;
 
-        $totalGapRows = $gap * max(0, \count($children) - 1);
-        $remainingRows = $rows - $totalGapRows;
+        // The rows skipped in the scrollback come first; the first child laid out here follows their gap.
+        $leadingChildren = 0;
+        $skippedGaps = 0;
+        if (null !== $prefix) {
+            $segments[] = $prefix->lines();
+            $lineCount = $prefix->height;
+            $first = false;
+            $leadingChildren = $prefix->visibleCount;
+            // The gaps between the skipped children that take rows are part of their height already.
+            $skippedGaps = max(0, $prefix->placedCount - 1);
+        }
+
+        $totalGapRows = $gap * max(0, $leadingChildren + \count($children) - 1 - $skippedGaps);
+        $remainingRows = $rows - $totalGapRows - $lineCount;
 
         $fillChildren = [];
         $nonFillRenders = [];

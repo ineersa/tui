@@ -60,6 +60,10 @@ abstract class AbstractWidget
      * Takes effect only when the application constructs Tui with committedRegions: true.
      * Virtual terminals always use the legacy renderer.
      *
+     * Rows above a finalized widget must not change afterwards: an application that changes or removes
+     * them must request a full render with Tui::requestRender(true) before rendering again, which replays
+     * the frame once.
+     *
      * Flags are honored on widgets placed by ContainerWidget layout. Descendants
      * rendered through WidgetContext::renderWidget() by a composite are ignored;
      * flag the composite itself. Any overridden postRender() suppresses descendant
@@ -255,7 +259,10 @@ abstract class AbstractWidget
         ++$this->renderRevision;
         $this->renderCacheLines = null;
 
-        if (null !== $this->parent) {
+        if ($this->parent instanceof ContainerWidget) {
+            // The container notes which child changed, to tell whether rows it skipped still hold.
+            $this->parent->onChildInvalidated($this);
+        } elseif (null !== $this->parent) {
             $this->parent->invalidate();
         }
     }
@@ -464,8 +471,9 @@ abstract class AbstractWidget
      * heavy work should be guarded by dirty checks.
      *
      * This is not a per-frame tick: when an ancestor's cached subtree is reused,
-     * this widget is not visited at all. Use {@see ScheduledTickTrait} for work
-     * that must run on every frame.
+     * this widget is not visited at all; nor is a child of a vertical container
+     * whose rows all reached the scrollback, on a frame that keeps them there.
+     * Use {@see ScheduledTickTrait} for work that must run on every frame.
      */
     public function beforeRender(): void
     {

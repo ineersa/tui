@@ -54,6 +54,8 @@ final class ScreenWriter
     private int $splitContentLineCount = 0;
     private int $committedLineCount = 0;
     private int $liveRowOffset = 0;
+    /** Whether the rows on the screen have to be written again on the next frame */
+    private bool $screenStale = false;
 
     /** @var array{row: int, col: int, shape: int}|null */
     private ?array $previousCursorPos = null;
@@ -107,6 +109,22 @@ final class ScreenWriter
     public function getScrollOffset(): int
     {
         return $this->scrollOffset;
+    }
+
+    /**
+     * First row of the next frame whose content is still read.
+     *
+     * The rows above it reached the scrollback and are only read again by a replay, which starts at the first row.
+     */
+    public function getFirstRequiredRow(): int
+    {
+        $columns = $this->terminal->getColumns();
+
+        if (!$this->committedRegions || null === $this->previousLines || (0 !== $this->previousWidth && $this->previousWidth !== $columns)) {
+            return 0;
+        }
+
+        return $this->scrollbackLineCount;
     }
 
     /**
@@ -174,6 +192,21 @@ final class ScreenWriter
         $this->previousWidth = -1; // -1 triggers widthChanged
         $this->hardwareCursorRow = 0;
         $this->maxLinesRendered = 0;
+    }
+
+    /**
+     * Repaint on the next write without replaying: the rows on the screen are written again where they are
+     * and the rows already in the scrollback are left alone.
+     */
+    public function repaintScreen(): void
+    {
+        if (!$this->committedRegions) {
+            $this->reset();
+
+            return;
+        }
+
+        $this->screenStale = true;
     }
 
     /**
@@ -266,7 +299,9 @@ final class ScreenWriter
         $columns = $this->terminal->getColumns();
         $liveCount = \count($lines) - $committed;
         $buffer = "\x1b[?2026h\x1b[?25l";
-        $screen = $this->previousLines?->toArray() ?? [];
+        $stale = $this->screenStale;
+        $screen = $stale ? [] : ($this->previousLines?->toArray() ?? []);
+        $this->screenStale = false;
 
         // A shortened prefix invalidates the old scrollback offset: replay it
         // so newly committed lines are not hidden behind that obsolete offset.
@@ -320,6 +355,12 @@ final class ScreenWriter
             if (($screen[$row] ?? null) !== $line) {
                 $buffer .= $this->moveToRow($row)."\r\x1b[2K".$this->prepareLine($line);
             }
+        }
+        // Rows below a frame shorter than the screen are not ours either, but nothing else repaints them
+        if ($stale && $height < $rows) {
+            $buffer .= $height > 0
+                ? $this->moveToRow($height - 1)."\x1b[B\r\x1b[J\x1b[A"
+                : $this->moveToRow(0)."\r\x1b[J";
         }
         if (0 === $this->splitContentLineCount) {
             $buffer .= $this->moveToRow(0)."\r";

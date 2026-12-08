@@ -15,8 +15,10 @@ use PHPUnit\Framework\TestCase;
 use Symfony\Component\Tui\Ansi\AnsiUtils;
 use Symfony\Component\Tui\Event\TabChangeEvent;
 use Symfony\Component\Tui\Render\RenderContext;
+use Symfony\Component\Tui\Render\Renderer;
 use Symfony\Component\Tui\Terminal\VirtualTerminal;
 use Symfony\Component\Tui\Tui;
+use Symfony\Component\Tui\Widget\ContainerWidget;
 use Symfony\Component\Tui\Widget\InputWidget;
 use Symfony\Component\Tui\Widget\TabItem;
 use Symfony\Component\Tui\Widget\TabPosition;
@@ -809,5 +811,24 @@ class TabsWidgetTest extends TestCase
 
         $focused = $tabs->render(new RenderContext(40, 10));
         $this->assertStringContainsString("\x1b[48;", $focused[1]);
+    }
+
+    public function testAChangeInTheActiveContentRendersTheTabsAgain()
+    {
+        $tabs = new TabsWidget([new TabItem('first', 'First', $content = new TextWidget('first text'))]);
+        $tui = new Tui(terminal: new VirtualTerminal(80, 24));
+        $tui->add($root = new ContainerWidget());
+        $root->add($tabs);
+        $renderer = new Renderer();
+        $shows = static fn (string $text): bool => [] !== array_filter(
+            $renderer->renderFrame($root, 80, 24)->toArray(),
+            static fn (string $line): bool => str_contains($line, $text),
+        );
+        $this->assertTrue($shows('first text'));
+
+        // The content is a child of the tabs, which are no container: they change with it all the same.
+        $content->setText('second text');
+
+        $this->assertTrue($shows('second text'));
     }
 }

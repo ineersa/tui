@@ -144,7 +144,10 @@ final class ChromeApplier
         ) ?? $innerLines);
     }
 
-    private function isIdentity(Style $style): bool
+    /**
+     * Whether apply() would return the lines as they are.
+     */
+    public function isIdentity(Style $style): bool
     {
         $border = $style->getBorder();
         $padding = $style->getPadding();

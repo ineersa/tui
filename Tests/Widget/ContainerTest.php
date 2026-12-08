@@ -22,6 +22,7 @@ use Symfony\Component\Tui\Style\Direction;
 use Symfony\Component\Tui\Style\Padding;
 use Symfony\Component\Tui\Style\Style;
 use Symfony\Component\Tui\Style\StyleSheet;
+use Symfony\Component\Tui\Widget\AbstractWidget;
 use Symfony\Component\Tui\Widget\ContainerWidget;
 use Symfony\Component\Tui\Widget\TextWidget;
 
@@ -573,6 +574,111 @@ class ContainerTest extends TestCase
         $this->assertSame(2, $updatedIdx - $firstIdx, 'Gap of 1 should produce 1 blank line between children');
     }
 
+    public function testVerticalExpansionFollowsTheChildren()
+    {
+        $container = new ContainerWidget();
+        $this->assertFalse($container->isVerticallyExpanded());
+
+        $container->add($child = new ContainerWidget());
+        $this->assertFalse($container->isVerticallyExpanded());
+
+        $child->expandVertically(true);
+        $this->assertTrue($container->isVerticallyExpanded());
+
+        $child->expandVertically(false);
+        $this->assertFalse($container->isVerticallyExpanded());
+
+        // It propagates from a descendant too, and stops when the descendant leaves.
+        $child->add($grandchild = new ContainerWidget());
+        $grandchild->expandVertically(true);
+        $this->assertTrue($child->isVerticallyExpanded());
+        $this->assertTrue($container->isVerticallyExpanded());
+
+        $child->remove($grandchild);
+        $this->assertFalse($child->isVerticallyExpanded());
+        $this->assertFalse($container->isVerticallyExpanded());
+
+        $container->add($other = (new ContainerWidget())->expandVertically(true));
+        $this->assertTrue($container->isVerticallyExpanded());
+        $container->remove($child);
+        $this->assertTrue($container->isVerticallyExpanded());
+        $container->remove($other);
+        $this->assertFalse($container->isVerticallyExpanded());
+
+        $container->add((new ContainerWidget())->expandVertically(true));
+        $container->clear();
+        $this->assertFalse($container->isVerticallyExpanded());
+
+        // The expansion of the container itself does not depend on its children.
+        $container->expandVertically(true);
+        $container->clear();
+        $this->assertTrue($container->isVerticallyExpanded());
+    }
+
+    public function testAContainerThatFiltersItsChildrenExpandsWithTheChildrenItLists()
+    {
+        $collapsible = new CollapsibleTestContainer();
+        $collapsible->add(new TextWidget('header'));
+        $collapsible->add($body = new ContainerWidget());
+        $body->add(new TextWidget('body'));
+        $body->expandVertically(true);
+        $root = new ContainerWidget();
+        $root->add($collapsible);
+        $root->add(new TextWidget('footer'));
+        $renderer = new Renderer();
+
+        $this->assertTrue($collapsible->isVerticallyExpanded());
+        $this->assertSame(['header', 'body', '', '', '', 'footer'], $renderer->renderFrame($root, 40, 6)->toArray());
+
+        // all() lists the header only from now on, though the body is still a child the container was given.
+        $collapsible->collapse();
+
+        $this->assertFalse($collapsible->isVerticallyExpanded());
+        $this->assertSame(['header', 'footer'], $renderer->renderFrame($root, 40, 6)->toArray());
+    }
+
+    public function testAContainerThatIndexesItsChildrenAfterCallingTheParentCollapsesWhenTheLastExpandingChildLeaves()
+    {
+        $root = $this->rootAround($indexed = new IndexingTestContainer(), $body = new ContainerWidget());
+        $renderer = new Renderer();
+        $this->assertSame(['body', '', '', '', '', 'footer'], $renderer->renderFrame($root, 40, 6)->toArray());
+
+        // parent::remove() invalidates the container before its own collection lost the child.
+        $indexed->remove($body);
+
+        $this->assertFalse($indexed->isVerticallyExpanded());
+        $this->assertSame(['footer'], $renderer->renderFrame($root, 40, 6)->toArray());
+    }
+
+    public function testAContainerThatIndexesItsChildrenAfterCallingTheParentExpandsWhenAChildJoinsExpanded()
+    {
+        $root = $this->rootAround($indexed = new IndexingTestContainer());
+        $renderer = new Renderer();
+        $this->assertSame(['footer'], $renderer->renderFrame($root, 40, 6)->toArray());
+
+        // parent::add() invalidates upward before the container's own collection holds the child.
+        $body = new ContainerWidget();
+        $body->add(new TextWidget('body'));
+        $body->expandVertically(true);
+        $indexed->add($body);
+
+        $this->assertTrue($indexed->isVerticallyExpanded());
+        $this->assertSame(['body', '', '', '', '', 'footer'], $renderer->renderFrame($root, 40, 6)->toArray());
+    }
+
+    public function testAContainerThatIndexesItsChildrenAfterCallingTheParentCollapsesWhenItIsCleared()
+    {
+        $root = $this->rootAround($indexed = new IndexingTestContainer(), $body = new ContainerWidget());
+        $renderer = new Renderer();
+        $this->assertSame(['body', '', '', '', '', 'footer'], $renderer->renderFrame($root, 40, 6)->toArray());
+
+        // parent::clear() invalidates upward before the container's own collection is empty.
+        $indexed->clear();
+
+        $this->assertFalse($indexed->isVerticallyExpanded());
+        $this->assertSame(['footer'], $renderer->renderFrame($root, 40, 6)->toArray());
+    }
+
     /**
      * @return string[]
      */
@@ -584,6 +690,23 @@ class ContainerTest extends TestCase
         $renderer = new Renderer();
 
         return $renderer->renderFrame($root, $columns, $rows)->toArray();
+    }
+
+    /**
+     * A root that is not expanded itself above a footer, around a container that fills the rows once a child expands.
+     */
+    private function rootAround(IndexingTestContainer $indexed, ?ContainerWidget $body = null): ContainerWidget
+    {
+        if (null !== $body) {
+            $body->add(new TextWidget('body'));
+            $body->expandVertically(true);
+            $indexed->add($body);
+        }
+        $root = new ContainerWidget();
+        $root->add($indexed);
+        $root->add(new TextWidget('footer'));
+
+        return $root;
     }
 }
 
@@ -601,5 +724,75 @@ class BeforeRenderTestContainer extends ContainerWidget
         if (null !== $this->targetText) {
             $this->targetText->setText('updated by beforeRender');
         }
+    }
+}
+
+/**
+ * Test helper: a container that lists its first child only once collapsed, whatever it was given.
+ *
+ * @internal
+ */
+final class CollapsibleTestContainer extends ContainerWidget
+{
+    /** @var list<AbstractWidget> */
+    private array $added = [];
+    private bool $collapsed = false;
+
+    public function add(AbstractWidget $widget): static
+    {
+        $this->added[] = $widget;
+
+        return parent::add($widget);
+    }
+
+    public function collapse(): void
+    {
+        $this->collapsed = true;
+        $this->invalidate();
+    }
+
+    public function all(): array
+    {
+        return $this->collapsed ? \array_slice($this->added, 0, 1) : $this->added;
+    }
+}
+
+/**
+ * Test helper: a container that keeps the children in a collection of its own, updated after the parent did its part.
+ *
+ * @internal
+ */
+final class IndexingTestContainer extends ContainerWidget
+{
+    /** @var array<int, AbstractWidget> */
+    private array $indexed = [];
+
+    public function add(AbstractWidget $widget): static
+    {
+        parent::add($widget);
+        $this->indexed[spl_object_id($widget)] = $widget;
+
+        return $this;
+    }
+
+    public function remove(AbstractWidget $widget): static
+    {
+        parent::remove($widget);
+        unset($this->indexed[spl_object_id($widget)]);
+
+        return $this;
+    }
+
+    public function clear(): static
+    {
+        parent::clear();
+        $this->indexed = [];
+
+        return $this;
+    }
+
+    public function all(): array
+    {
+        return array_values($this->indexed);
     }
 }
