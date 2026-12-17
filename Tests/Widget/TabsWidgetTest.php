@@ -11,6 +11,7 @@
 
 namespace Symfony\Component\Tui\Tests\Widget;
 
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Symfony\Component\Tui\Ansi\AnsiUtils;
 use Symfony\Component\Tui\Event\TabChangeEvent;
@@ -548,6 +549,30 @@ class TabsWidgetTest extends TestCase
         $this->assertStringContainsString('c', $lines[3]);
     }
 
+    #[DataProvider('provideHorizontalHeaderWindows')]
+    public function testHorizontalHeaderShowsTheNeighborTabsThatFit(int $activeIndex, int $columns, string $expected)
+    {
+        $tabs = new TabsWidget([
+            new TabItem('a', 'A', new TextWidget('a')),
+            new TabItem('b', 'B', new TextWidget('b')),
+            new TabItem('c', 'C', new TextWidget('c')),
+        ]);
+        $tabs->setActiveTab($activeIndex);
+
+        $lines = $tabs->render(new RenderContext($columns, 3));
+
+        $this->assertSame($expected, AnsiUtils::stripAnsiCodes($lines[1]));
+    }
+
+    public static function provideHorizontalHeaderWindows(): iterable
+    {
+        yield 'all tabs' => [1, 15, '│ A ││ B ││ C │'];
+        yield 'left tab fits exactly' => [1, 10, '│ A ││ B │'];
+        yield 'left tab one column too wide' => [2, 9, '│ C │    '];
+        yield 'right tab fits exactly' => [0, 10, '│ A ││ B │'];
+        yield 'right tab one column too wide' => [0, 9, '│ A │    '];
+    }
+
     public function testVerticalHeaderKeepsActiveTabVisible()
     {
         $items = [];
@@ -791,6 +816,33 @@ class TabsWidgetTest extends TestCase
         $tabs->handleInput("\x1b[D");
 
         $this->assertNull($tabs->getActiveTabId());
+    }
+
+    public function testALabelWithLineBreaksStaysOnItsRow()
+    {
+        $tabs = new TabsWidget([
+            new TabItem('a', "one\r\ntwo", new TextWidget('x')),
+            new TabItem('b', "three\n\nfour", new TextWidget('y')),
+        ]);
+        $lines = array_map(static fn (string $line): string => rtrim(AnsiUtils::stripAnsiCodes($line), ' '), $tabs->render(new RenderContext(40, 24)));
+
+        $this->assertSame([
+            '╭─────────╮╭────────────╮',
+            '│ one two ││ three four │',
+            '┘         └┴────────────┴───────────────',
+        ], $lines);
+
+        $tabs->setPosition(TabPosition::Left);
+        $lines = array_map(static fn (string $line): string => rtrim(AnsiUtils::stripAnsiCodes($line), ' '), $tabs->render(new RenderContext(40, 24)));
+
+        $this->assertSame([
+            '╭───────────────────────────────────────',
+            '│ one two',
+            '╰────────────┐',
+            '╭────────────┤',
+            '│ three four │',
+            '╰────────────┴──────────────────────────',
+        ], $lines);
     }
 
     public function testFocusedTabsRenderBackgroundOnHeaderLabels()

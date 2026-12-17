@@ -29,9 +29,15 @@ final class Terminal implements TerminalInterface
 
     // How long an incomplete escape sequence waits for the rest of its bytes, in seconds
     private const float PENDING_INPUT_TIMEOUT = 0.05;
+    // How long the start of a sequence that is no key waits for its end after that, before it is dropped, in seconds
+    private const float SPLIT_SEQUENCE_TIMEOUT = 1.0;
     // How long a lone ESC waits for the rest of an escape sequence, locally and over SSH, in seconds
     private const float ESCAPE_TIMEOUT = 0.01;
     private const float SSH_ESCAPE_TIMEOUT = 0.1;
+    // How long stop() waits for the reply that ends the input still on its way, in seconds
+    private const int DISCARD_INPUT_TIMEOUT = 1;
+    // How often the timer that keeps the event loop alive without STDIN fires, in seconds: the loop sleeps until then with usleep(), which takes at most about 71 minutes on PHP 8.6
+    private const float KEEP_ALIVE_INTERVAL = 60.0;
 
     private ?StdinBuffer $stdinBuffer = null;
 
@@ -41,6 +47,7 @@ final class Terminal implements TerminalInterface
     private ?string $stdinCallbackId = null;
     private ?string $signalCallbackId = null;
     private ?string $pendingInputTimerId = null;
+    private ?string $keepAliveTimerId = null;
 
     /** @var (\Closure(string): void)|null */
     private ?\Closure $onInput = null;
@@ -75,6 +82,10 @@ final class Terminal implements TerminalInterface
         $this->onResize = $onResize(...);
         $this->onKittyProtocolActivated = $onKittyProtocolActivated(...);
         $this->started = true;
+
+        // SIGWINCH was not watched until now, so the size may have changed since it was read
+        $this->cachedColumns = null;
+        $this->cachedRows = null;
 
         // Save initial terminal state and enable raw mode
         if ($this->hasSttyAvailable()) {
@@ -119,6 +130,14 @@ final class Terminal implements TerminalInterface
             $data = fread(\STDIN, 4096);
             if (false !== $data && '' !== $data) {
                 $this->processInput($data);
+            } elseif (false === $data || stream_get_meta_data(\STDIN)['eof']) {
+                // A stream at EOF stays readable, so watching it would run this callback on every turn of the loop.
+                // An empty read without EOF only means that no data is ready yet.
+                $this->stopReadingStdin();
+
+                // Keep the event loop alive. Without pcntl, nothing else may be left to wait for and the loop would end.
+                // With pcntl, a loop that only waits for a signal can fail on PHP 8.6, as usleep() rejects an endless sleep there.
+                $this->keepAliveTimerId = EventLoop::repeat(self::KEEP_ALIVE_INTERVAL, static function (): void {});
             }
         });
     }
@@ -130,10 +149,12 @@ final class Terminal implements TerminalInterface
         }
         $this->started = false;
 
-        // Cancel STDIN watcher
-        if (null !== $this->stdinCallbackId) {
-            EventLoop::cancel($this->stdinCallbackId);
-            $this->stdinCallbackId = null;
+        // Cancel STDIN watcher and the timer that kept the loop alive without it
+        $this->stopReadingStdin();
+
+        if (null !== $this->keepAliveTimerId) {
+            EventLoop::cancel($this->keepAliveTimerId);
+            $this->keepAliveTimerId = null;
         }
 
         if (null !== $this->pendingInputTimerId) {
@@ -154,6 +175,7 @@ final class Terminal implements TerminalInterface
         if ($this->kittyProtocolActive) {
             $this->write("\x1b[<u");
             $this->kittyProtocolActive = false;
+            $this->discardPendingInput();
         }
 
         // Clear stdin buffer
@@ -268,7 +290,7 @@ final class Terminal implements TerminalInterface
         // Query terminal size directly using stty
         // shell_exec is required here because stty must operate on the
         // process's own tty; proc_open gives the child a pipe, not the tty.
-        $sttyOutput = shell_exec('stty size 2>/dev/null');
+        $sttyOutput = $this->hasSttyAvailable() ? shell_exec('stty size 2>/dev/null') : null;
 
         if (null !== $sttyOutput && false !== $sttyOutput && preg_match('/^(\d+)\s+(\d+)$/', trim($sttyOutput), $matches)) {
             $this->cachedRows = (int) $matches[1];
@@ -340,6 +362,47 @@ final class Terminal implements TerminalInterface
         return $available = (bool) shell_exec('stty 2>/dev/null');
     }
 
+    /**
+     * Discard the input sent before the terminal stopped using the Kitty protocol.
+     *
+     * Over a slow connection, the release of the key that quits is still on its way, and the shell would read it as text.
+     * The terminal replies to the query after everything it sent before, so the reply tells when to stop reading.
+     */
+    private function discardPendingInput(): void
+    {
+        $this->write("\x1b[?u");
+
+        // Read byte by byte and unbuffered, as what follows the reply is for the shell
+        stream_set_read_buffer(\STDIN, 0);
+        $input = '';
+        $deadline = hrtime(true) + self::DISCARD_INPUT_TIMEOUT * 1_000_000_000;
+
+        while (!preg_match('/\x1b\[\?\d+u$/D', $input) && 0 < $timeout = intdiv($deadline - hrtime(true), 1000)) {
+            $read = [\STDIN];
+            $write = $except = null;
+            // Interrupted by a signal when false
+            if (!@stream_select($read, $write, $except, 0, $timeout)) {
+                continue;
+            }
+
+            $data = fread(\STDIN, 1);
+            if (false === $data || ('' === $data && feof(\STDIN))) {
+                return;
+            }
+
+            // The reply is much shorter than that
+            $input = substr($input, -16).$data;
+        }
+    }
+
+    private function stopReadingStdin(): void
+    {
+        if (null !== $this->stdinCallbackId) {
+            EventLoop::cancel($this->stdinCallbackId);
+            $this->stdinCallbackId = null;
+        }
+    }
+
     private function processInput(string $data): void
     {
         if (null !== $this->pendingInputTimerId) {
@@ -366,6 +429,14 @@ final class Terminal implements TerminalInterface
             $this->pendingInputTimerId = EventLoop::delay($timeout, function (): void {
                 $this->pendingInputTimerId = null;
                 $this->stdinBuffer?->flushPending();
+
+                // An InputEvent listener may call stop()
+                if ($this->started && '' !== $this->stdinBuffer?->getBuffer()) {
+                    $this->pendingInputTimerId = EventLoop::delay(self::SPLIT_SEQUENCE_TIMEOUT, function (): void {
+                        $this->pendingInputTimerId = null;
+                        $this->stdinBuffer?->dropPending();
+                    });
+                }
             });
         }
     }

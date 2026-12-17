@@ -134,6 +134,14 @@ final class Renderer implements WidgetRendererInterface
     }
 
     /**
+     * Forget the position of a widget and of its descendants, as they left the widget tree.
+     */
+    public function removeWidgetRect(AbstractWidget $widget): void
+    {
+        $this->positionTracker->removeWidgetRect($widget);
+    }
+
+    /**
      * Render the widget tree starting from root.
      *
      * Rows above $skipAbove already reached the scrollback: in committed mode their
@@ -225,7 +233,7 @@ final class Renderer implements WidgetRendererInterface
             }
         } else {
             $innerContext = $this->chromeApplier->computeInnerContext($styledContext, $resolvedStyle);
-            $lines = $this->chromeApplier->apply(new ArrayLineBuffer($widget->render($innerContext)), $context->getColumns(), $resolvedStyle, $widget);
+            $lines = $this->chromeApplier->apply(new ArrayLineBuffer(array_values($widget->render($innerContext))), $context->getColumns(), $resolvedStyle, $widget);
         }
 
         if ($postRenderOverridden) {
@@ -397,10 +405,15 @@ final class Renderer implements WidgetRendererInterface
             $widget->takeLowestInvalidatedChild();
         }
 
-        $children = array_values(array_filter(
-            null === $prefix ? $widget->all() : \array_slice($widget->all(), $prefix->scanned),
-            fn (AbstractWidget $child) => !$this->resolveStyle($child)->getHidden(),
-        ));
+        $candidates = null === $prefix ? $widget->all() : \array_slice($widget->all(), $prefix->scanned);
+        $children = [];
+        foreach ($candidates as $child) {
+            if (!$this->resolveStyle($child)->getHidden()) {
+                $children[] = $child;
+            } elseif ($this->positionTracker->isActive()) {
+                $this->positionTracker->removeWidgetRect($child);
+            }
+        }
 
         if (!$children && null === $prefix) {
             return [$this->chromeApplier->apply(new ArrayLineBuffer([]), $columns, $resolvedStyle, $widget), null];

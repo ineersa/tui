@@ -68,6 +68,30 @@ class MarkdownTest extends TestCase
         yield 'link' => ['[Click here](https://example.com)', 60, ['Click here', 'example.com']];
     }
 
+    #[DataProvider('linkProvider')]
+    public function testLinkUrlIsShownOnce(string $markdown, string $expected)
+    {
+        $lines = $this->createMarkdown($markdown)->render(new RenderContext(80, 24));
+
+        $this->assertSame([$expected], array_map(AnsiUtils::stripAnsiCodes(...), $lines));
+    }
+
+    /**
+     * @return iterable<string, array{string, string}>
+     */
+    public static function linkProvider(): iterable
+    {
+        yield 'bare URL' => ['See https://example.com for more', 'See https://example.com for more'];
+        yield 'URL in angle brackets' => ['See <https://example.com> for more', 'See https://example.com for more'];
+        yield 'bare email' => ['Ask me@example.com for more', 'Ask me@example.com for more'];
+        yield 'email in angle brackets' => ['Ask <me@example.com> for more', 'Ask me@example.com for more'];
+        yield 'text equal to the URL' => ['[https://example.com](https://example.com)', 'https://example.com'];
+        yield 'styled text equal to the URL' => ['[https://**example**.com](https://example.com)', 'https://example.com'];
+        yield 'other text' => ['[Click here](https://example.com)', 'Click here (https://example.com)'];
+        yield 'other URL as text' => ['[https://example.com](https://example.org)', 'https://example.com (https://example.org)'];
+        yield 'bare domain' => ['See www.example.com', 'See www.example.com (http://www.example.com)'];
+    }
+
     public function testRenderUnattachedUsesDefaultElementStyles()
     {
         $md = new MarkdownWidget("# Hello\n\nsome **bold** and *italic* text");
@@ -149,6 +173,26 @@ class MarkdownTest extends TestCase
         $this->assertStringContainsString('World', $lines2[0]);
     }
 
+    #[DataProvider('controlCharacterEntityProvider')]
+    public function testControlCharactersWrittenAsEntitiesAreStripped(string $markdown)
+    {
+        $content = implode("\n", $this->createMarkdown($markdown)->render(new RenderContext(60, 24)));
+
+        $this->assertStringContainsString(']0;title', $content);
+        $this->assertDoesNotMatchRegularExpression("/\x1b\\]|\x07|\xc2[\x80-\x9f]/", $content);
+    }
+
+    public static function controlCharacterEntityProvider(): iterable
+    {
+        yield 'decimal' => ['a &#27;]0;title&#7; b'];
+        yield 'hexadecimal' => ['a &#x1b;]0;title&#x7; b'];
+        yield 'C1' => ['a &#x9d;]0;title&#x9c; b'];
+        yield 'heading' => ['# &#27;]0;title&#7;'];
+        yield 'link text' => ['[&#27;]0;title&#7;](https://example.com)'];
+        yield 'image text' => ['![&#27;]0;title&#7;](https://example.com)'];
+        yield 'table cell' => ["| a |\n|---|\n| &#27;]0;title&#7; |"];
+    }
+
     public function testRenderRawHtmlTags()
     {
         $md = $this->createMarkdown('Hello <b>world</b> and <system-reminder> test');
@@ -209,6 +253,61 @@ class MarkdownTest extends TestCase
                 \sprintf('Line %d exceeds width: %d > %d (code block with long line)', $i, $lineWidth, $width),
             );
         }
+    }
+
+    /**
+     * @param string[] $expected
+     */
+    #[DataProvider('longCodeLineProvider')]
+    public function testLongCodeLineIsWrapped(string $markdown, int $columns, array $expected)
+    {
+        $lines = $this->createMarkdown($markdown)->render(new RenderContext($columns, 24));
+
+        foreach ($lines as $line) {
+            $this->assertSame($columns, AnsiUtils::visibleWidth($line));
+        }
+
+        $this->assertSame($expected, array_map(static fn (string $line) => rtrim(AnsiUtils::stripAnsiCodes($line)), \array_slice($lines, 1, -1)));
+    }
+
+    /**
+     * @return iterable<string, array{string, int, string[]}>
+     */
+    public static function longCodeLineProvider(): iterable
+    {
+        yield 'fenced' => ["```\ncomposer require symfony/tui\n```", 20, ['  composer require', '  symfony/tui']];
+        yield 'highlighted' => ["```php\n\$total = \$price + \$shipping;\n```", 20, ['  $total = $price +', '  $shipping;']];
+        yield 'indented' => ['    composer require symfony/tui', 20, ['  composer require', '  symfony/tui']];
+        yield 'longer than the width' => ["```\nabcdefghijklmno\n```", 12, ['  abcdefghij', '  klmno']];
+        yield 'wide characters' => ["```\n日本語日本語\n```", 9, ['  日本語', '  日本語']];
+        yield 'indentation and empty lines' => ["```\na\n\n    b\n```", 20, ['  a', '', '      b']];
+    }
+
+    #[DataProvider('multiLineTokenProvider')]
+    public function testHighlightedTokenKeepsItsColorOnItsNextLines(string $code, int $nextRow, string $nextRowChar)
+    {
+        $lines = (new MarkdownWidget("```php\n".$code."\n```"))->render(new RenderContext(40, 24));
+
+        $styles = [];
+        foreach ([1 => '/', $nextRow => $nextRowChar] as $row => $char) {
+            $screen = new ScreenBuffer(40, 1);
+            $screen->write($lines[$row]);
+            $cells = $screen->getCells()[0];
+            $styles[] = $cells[array_search($char, array_column($cells, 'char'), true)]['style'];
+        }
+
+        $this->assertNotSame('', $styles[0]);
+        $this->assertSame($styles[0], $styles[1]);
+    }
+
+    public static function multiLineTokenProvider(): iterable
+    {
+        yield 'docblock' => ["/**\n * Docblock line two\n */", 2, 'D'];
+        yield 'block comment' => ["/* one\n   two */", 2, 't'];
+
+        $docblock = "/**\n * Summary\n *\n * @param int \$x the x value\n * more text\n */";
+        yield 'docblock after a tag' => [$docblock, 4, 'v'];
+        yield 'docblock on the line after a tag' => [$docblock, 5, 'm'];
     }
 
     public function testRenderTaskListCheckboxes()
@@ -382,6 +481,11 @@ class MarkdownTest extends TestCase
         yield 'nested list in a loose list item' => ["- a\n\n  - b\n  - c", ['• a', '', '  • b', '  • c']];
         yield 'paragraphs in a tight list item' => ["- a\n  b", ['• a', '  b']];
         yield 'nested list in a tight list item' => ["- a\n  - b", ['• a', '  • b']];
+        yield 'empty list item' => ["1. a\n2.\n3. c", ['1. a', '2.', '3. c']];
+        yield 'empty first and last list items' => ["-\n- b\n-", ['•', '• b', '•']];
+        yield 'empty loose list item' => ["- a\n\n-\n\n- c", ['• a', '', '•', '', '• c']];
+        yield 'empty nested list item' => ["- a\n  - b\n  -\n  - c", ['• a', '  • b', '  •', '  • c']];
+        yield 'empty list item in a blockquote' => ["> - a\n> -", ['│ • a', '│ •']];
     }
 
     #[DataProvider('htmlCommentProvider')]
@@ -481,6 +585,91 @@ class MarkdownTest extends TestCase
                 $this->assertSame($columns, AnsiUtils::visibleWidth($line), \sprintf('Every table row fills exactly %d columns.', $columns));
             }
         }
+    }
+
+    /**
+     * @param list<string> $expected
+     */
+    #[DataProvider('narrowTableProvider')]
+    public function testNarrowTableKeepsWordsAndWideCharactersWhole(string $markdown, int $columns, array $expected)
+    {
+        $lines = (new MarkdownWidget($markdown))->render(new RenderContext($columns, 24));
+
+        $this->assertSame($expected, array_map(rtrim(...), array_map(AnsiUtils::stripAnsiCodes(...), $lines)));
+    }
+
+    public static function narrowTableProvider(): iterable
+    {
+        yield 'short word next to a long text' => ["| Id | Description |\n|---|---|\n| alpha | the first letter of the greek alphabet |", 34, [
+            '┌───────┬────────────────────────┐',
+            '│ Id    │ Description            │',
+            '├───────┼────────────────────────┤',
+            '│ alpha │ the first letter of    │',
+            '│       │ the greek alphabet     │',
+            '└───────┴────────────────────────┘',
+        ]];
+        yield 'styled word' => ["| Id | Text |\n|---|---|\n| **alpha** | one two three four |", 22, [
+            '┌───────┬────────────┐',
+            '│ Id    │ Text       │',
+            '├───────┼────────────┤',
+            '│ alpha │ one two    │',
+            '│       │ three four │',
+            '└───────┴────────────┘',
+        ]];
+        yield 'wide character next to a word that does not fit' => ["| Flag | 值 |\n|---|---|\n| ENABLE_EXPERIMENTAL_FEATURE | 否 |", 24, [
+            '┌─────────────────┬────┐',
+            '│ Flag            │ 值 │',
+            '├─────────────────┼────┤',
+            '│ ENABLE_EXPERIME │ 否 │',
+            '│ NTAL_FEATURE    │    │',
+            '└─────────────────┴────┘',
+        ]];
+        yield 'no-break space' => ["| Id | Text |\n|---|---|\n| 10\u{a0}km | one two three four |", 22, [
+            '┌───────┬────────────┐',
+            '│ Id    │ Text       │',
+            '├───────┼────────────┤',
+            "│ 10\u{a0}km │ one two    │",
+            '│       │ three four │',
+            '└───────┴────────────┘',
+        ]];
+        yield 'words next to a URL that does not fit' => ["| Link | Text |\n|---|---|\n| https://example.com/some/long/path | some configuration |", 33, [
+            '┌───────────────┬───────────────┐',
+            '│ Link          │ Text          │',
+            '├───────────────┼───────────────┤',
+            '│ https://examp │ some          │',
+            '│ le.com/some/l │ configuration │',
+            '│ ong/path      │               │',
+            '└───────────────┴───────────────┘',
+        ]];
+        yield 'text that breaks between any two characters' => ["| Id | 説明 |\n|---|---|\n| alpha | 日本語の長い説明 |", 20, [
+            '┌───────┬──────────┐',
+            '│ Id    │ 説明     │',
+            '├───────┼──────────┤',
+            '│ alpha │ 日本語の │',
+            '│       │ 長い説明 │',
+            '└───────┴──────────┘',
+        ]];
+        yield 'words next to text that breaks between any two characters' => ["| Id | 説明 |\n|---|---|\n| alpha beta gamma | 日本語の長い説明 |", 27, [
+            '┌─────────────┬───────────┐',
+            '│ Id          │ 説明      │',
+            '├─────────────┼───────────┤',
+            '│ alpha beta  │ 日本語の  │',
+            '│ gamma       │ 長い説明  │',
+            '└─────────────┴───────────┘',
+        ]];
+        yield 'wide character wider than its share of the width' => ["| 是 | ab | cd |\n|---|---|---|\n| 否 | ef | gh |", 14, [
+            '┌────┬───┬───┐',
+            '│ 是 │ a │ c │',
+            '│    │ b │ d │',
+            '├────┼───┼───┤',
+            '│ 否 │ e │ g │',
+            '│    │ f │ h │',
+            '└────┴───┴───┘',
+        ]];
+        yield 'no room for a wide character in each column' => ["| 是 | 否 |\n|---|---|\n| 日 | 本 |", 10, [
+            '是 | 否',
+            '日 | 本',
+        ]];
     }
 
     /**

@@ -101,6 +101,18 @@ class InputTest extends TestCase
         $this->assertSame('x42', $input->getValue());
     }
 
+    public function testTypeKeysInTheXtermFormat()
+    {
+        $input = new InputWidget();
+
+        // Shift+E, ", Shift+A, Shift+Backspace, then Ctrl+A before typing Shift+X
+        foreach (["\x1b[27;2;69~", "\x1b[27;2;34~", "\x1b[27;2;65~", "\x1b[27;2;127~", "\x1b[27;5;97~", "\x1b[27;2;88~"] as $data) {
+            $input->handleInput($data);
+        }
+
+        $this->assertSame('XE"', $input->getValue());
+    }
+
     public function testTypeCharacter()
     {
         $input = new InputWidget();
@@ -527,6 +539,36 @@ class InputTest extends TestCase
         $this->assertLessThanOrEqual(15, AnsiUtils::visibleWidth($lines[0]));
     }
 
+    #[DataProvider('provideCursorInScrolledValue')]
+    public function testRenderKeepsTheCursorVisible(string $value, int $leftMoves, int $columns, string $expected)
+    {
+        $input = new InputWidget();
+        $input->setPrompt('');
+        $input->setValue($value);
+        $input->setFocused(true);
+        for ($i = 0; $i < $leftMoves; ++$i) {
+            $input->handleInput("\x1b[D");
+        }
+
+        $this->assertSame([$expected], $input->render(new RenderContext($columns, 24)));
+    }
+
+    public static function provideCursorInScrolledValue(): iterable
+    {
+        $marker = AnsiUtils::cursorMarker();
+
+        yield 'end' => ['abcdefghij', 0, 5, 'ghij'.$marker.' '];
+        yield 'one before the end' => ['abcdefghij', 1, 5, 'fghi'.$marker.'j'];
+        yield 'half a field before the end' => ['abcdefghij', 2, 5, 'gh'.$marker.'ij '];
+        yield 'middle' => ['abcdefghij', 5, 5, 'de'.$marker.'fgh'];
+        yield 'start' => ['abcdefghij', 10, 5, $marker.'abcde'];
+        yield 'end of a value as wide as the field' => ['abcde', 0, 5, 'bcde'.$marker.' '];
+        yield 'middle of a value that fits' => ['abc', 2, 10, 'a'.$marker.'bc       '];
+        yield 'multibyte character before the cursor' => ['aéb', 1, 3, 'é'.$marker.'b '];
+        yield 'end of a long Unicode value' => ['abcdefghij世界尾', 0, 6, '界尾'.$marker.'  '];
+        yield 'tab' => ["a\tb", 0, 10, "a\tb".$marker.'     '];
+    }
+
     public function testPastedEscapeSequencesAreStripped()
     {
         $input = new InputWidget();
@@ -552,6 +594,15 @@ class InputTest extends TestCase
         $input->handleInput("\x1b[200~a\r\nb\x00c\x1b[201~");
 
         $this->assertSame('abc', $input->getValue());
+    }
+
+    public function testSetValueRemovesNewlines()
+    {
+        $input = new InputWidget();
+        $input->setValue("a\nb\r\nc\rd");
+
+        $this->assertSame('abcd', $input->getValue());
+        $this->assertCount(1, $input->render(new RenderContext(80, 24)));
     }
 
     public function testPasteThatSanitizesToNothingIsIgnored()

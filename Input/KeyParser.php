@@ -44,6 +44,9 @@ final class KeyParser
         'meta' => self::MOD_META,
     ];
 
+    // xterm's modifyOtherKeys format: CSI 27 ; modifiers ; codepoint ~
+    private const MODIFY_OTHER_KEYS_PATTERN = '/^\x1b\[27;(\d+);(\d+)~$/';
+
     private const EVENT_PRESS = 1;
     private const EVENT_REPEAT = 2;
     private const EVENT_RELEASE = 3;
@@ -270,7 +273,13 @@ final class KeyParser
     private const SYMBOL_KEYS = [
         '`', '-', '=', '[', ']', '\\', ';', "'", ',', '.', '/',
         '!', '@', '#', '$', '%', '^', '&', '*', '(', ')', '_', '+',
-        '|', '~', '{', '}', ':', '<', '>', '?',
+        '|', '~', '{', '}', ':', '"', '<', '>', '?',
+    ];
+
+    // The symbols that Shift types on a US layout
+    private const SHIFTED_SYMBOL_KEYS = [
+        '~', '!', '@', '#', '$', '%', '^', '&', '*', '(', ')', '_', '+',
+        '|', '{', '}', ':', '"', '<', '>', '?',
     ];
 
     private bool $kittyProtocolActive = false;
@@ -345,15 +354,18 @@ final class KeyParser
     }
 
     /**
-     * Return the text a Kitty protocol key event types, if any.
+     * Return the text typed by a key event in the Kitty protocol or in xterm's modifyOtherKeys format, if any.
      *
-     * Some terminals report keys that type text as escape sequences, like the digits and operators of the keypad.
+     * Some terminals report keys that type text as escape sequences, like the digits and operators of the keypad or shifted letters.
      *
      * @internal
      */
     public function decodePrintable(string $data): ?string
     {
-        if (!preg_match('/^\x1b\[(\d+)(?::(\d*))?(?::(\d+))?(?:;(\d+))?(?::(\d+))?u$/', $data, $match)) {
+        if (preg_match(self::MODIFY_OTHER_KEYS_PATTERN, $data, $match)) {
+            // Same fields as in the Kitty format, without a shifted key as the code point is already the shifted one
+            $match = [1 => $match[2], 4 => $match[1]];
+        } elseif (!preg_match('/^\x1b\[(\d+)(?::(\d*))?(?::(\d+))?(?:;(\d+))?(?::(\d+))?u$/', $data, $match)) {
             return null;
         }
 
@@ -413,6 +425,10 @@ final class KeyParser
             || (str_starts_with($data, "\x1b[") && (str_ends_with($data, 'u') || str_contains($data, ':') || str_contains($data, ';')))
         ) {
             $kitty = $this->parseKittySequence($data);
+            if (isset($kitty['shifted_symbol'])) {
+                $kitty['codepoint'] = $kitty['shifted_symbol'];
+                $kitty['modifier'] &= ~self::MOD_SHIFT;
+            }
             if (null !== $kitty && null !== $keyName = $this->keyNameFromCodepoint($kitty['codepoint'])) {
                 if (null === $mods = $this->modsFromFlags($kitty['modifier'])) {
                     return null;
@@ -487,6 +503,9 @@ final class KeyParser
                 if (($code >= 48 && $code <= 57) || ($code >= 97 && $code <= 122) || \in_array($data[1], self::SYMBOL_KEYS, true)) {
                     return $press('alt+'.$data[1]);
                 }
+                if ($code >= 65 && $code <= 90) {
+                    return $press('shift+alt+'.strtolower($data[1]));
+                }
             }
         }
 
@@ -508,24 +527,43 @@ final class KeyParser
     }
 
     /**
-     * @return array{codepoint: int, modifier: int, event_type: int}|null
+     * @return array{codepoint: int, modifier: int, event_type: int, shifted_symbol?: int|null}|null
      */
     private function parseKittySequence(string $data): ?array
     {
+        if (preg_match(self::MODIFY_OTHER_KEYS_PATTERN, $data, $match)) {
+            $modifier = (int) $match[1] - 1;
+            $codepoint = (int) $match[2];
+
+            return [
+                'codepoint' => $this->unshiftLetter($codepoint, $modifier),
+                'modifier' => $modifier,
+                'event_type' => self::EVENT_PRESS,
+                // Some terminals report the unshifted key instead, so only symbols known to need Shift are taken for the typed one
+                'shifted_symbol' => ($modifier & self::MOD_SHIFT) && $codepoint < 128 && \in_array(\chr($codepoint), self::SHIFTED_SYMBOL_KEYS, true) ? $codepoint : null,
+            ];
+        }
+
         // Format: ESC [ codepoint[:shifted_key[:base_layout_key]] [;modifiers[:event_type]] u
-        // We parse the full syntax but only use the codepoint (logical key)
-        // for key resolution. The base_layout_key (US QWERTY physical position)
-        // is intentionally ignored; keybindings must follow the logical layout
-        // so that e.g. Ctrl+W means Ctrl+W on every keyboard layout.
+        // Keys are resolved from the codepoint (logical key) and the symbol it types with Shift, so that Ctrl+W means Ctrl+W on every Latin layout.
+        // Only a letter or a digit of another script, which no key id can name, is resolved from the base_layout_key (US QWERTY physical position).
         if (preg_match('/^\x1b\[(\d+)(?::(\d*))?(?::(\d+))?(?:;(\d+))?(?::(\d+))?u$/', $data, $match)) {
             $codepoint = self::KEYPAD_CODEPOINTS[(int) $match[1]] ?? (int) $match[1];
             $modifierValue = isset($match[4]) && '' !== $match[4] ? (int) $match[4] : 1;
             $eventType = $this->parseEventType($match[5] ?? null);
+            $shiftedKey = (int) ($match[2] ?? 0);
+
+            // Without another modifier than Shift, the key types its own letter
+            if ((($modifierValue - 1) & ~self::LOCK_MASK & ~self::MOD_SHIFT) && null !== $this->keyNameFromChar($baseLayoutKey = (int) ($match[3] ?? 0)) && $this->isNonLatinLetterOrDigit($codepoint)) {
+                $codepoint = $baseLayoutKey;
+            }
 
             return [
-                'codepoint' => $codepoint,
+                'codepoint' => $this->unshiftLetter($codepoint, $modifierValue - 1),
                 'modifier' => $modifierValue - 1,
                 'event_type' => $eventType,
+                // Letters are named with Shift, as "shift+a"
+                'shifted_symbol' => (($modifierValue - 1) & self::MOD_SHIFT) && ($shiftedKey < 97 || $shiftedKey > 122) && null !== $this->keyNameFromChar($shiftedKey) ? $shiftedKey : null,
             ];
         }
 
@@ -597,6 +635,22 @@ final class KeyParser
             'modifier' => $modifierValue - 1,
             'event_type' => $eventType,
         ];
+    }
+
+    /**
+     * Key ids name letters in lowercase, while xterm reports the uppercase letter that Shift types.
+     */
+    private function unshiftLetter(int $codepoint, int $modifier): int
+    {
+        return ($modifier & self::MOD_SHIFT) && $codepoint >= 65 && $codepoint <= 90 ? $codepoint + 32 : $codepoint;
+    }
+
+    /**
+     * Some scripts, like Thai, also have keys for vowel signs, which are marks.
+     */
+    private function isNonLatinLetterOrDigit(int $codepoint): bool
+    {
+        return $codepoint > 127 && false !== ($char = mb_chr($codepoint, 'UTF-8')) && preg_match('/^(?![\p{Latin}\p{Common}\p{Inherited}])[\p{L}\p{M}\p{N}]$/u', $char);
     }
 
     private function parseEventType(?string $eventTypeStr): int
@@ -729,9 +783,6 @@ final class KeyParser
                     ) {
                         return true;
                     }
-                    if ($this->matchesModifyOtherKeys($data, self::CODEPOINTS['enter'], self::MOD_SHIFT)) {
-                        return true;
-                    }
                     if ($this->kittyProtocolActive) {
                         return "\x1b\r" === $data || "\n" === $data;
                     }
@@ -745,9 +796,6 @@ final class KeyParser
                     ) {
                         return true;
                     }
-                    if ($this->matchesModifyOtherKeys($data, self::CODEPOINTS['enter'], self::MOD_ALT)) {
-                        return true;
-                    }
                     if (!$this->kittyProtocolActive) {
                         return "\x1b\r" === $data;
                     }
@@ -759,13 +807,11 @@ final class KeyParser
                         || (!$this->kittyProtocolActive && "\n" === $data)
                         || "\x1bOM" === $data
                         || $this->matchesKittySequence($data, self::CODEPOINTS['enter'], 0)
-                        || $this->matchesKittySequence($data, self::CODEPOINTS['kp_enter'], 0)
-                        || $this->matchesModifyOtherKeys($data, self::CODEPOINTS['enter'], 0);
+                        || $this->matchesKittySequence($data, self::CODEPOINTS['kp_enter'], 0);
                 }
 
                 return $this->matchesKittySequence($data, self::CODEPOINTS['enter'], $modifier)
-                    || $this->matchesKittySequence($data, self::CODEPOINTS['kp_enter'], $modifier)
-                    || $this->matchesModifyOtherKeys($data, self::CODEPOINTS['enter'], $modifier);
+                    || $this->matchesKittySequence($data, self::CODEPOINTS['kp_enter'], $modifier);
 
             case 'backspace':
                 if ($alt && !$ctrl && !$shift) {
@@ -961,6 +1007,10 @@ final class KeyParser
                 }
             }
 
+            if ($alt && $shift && !$ctrl && !$this->kittyProtocolActive && $key >= 'a' && $key <= 'z' && "\x1b".strtoupper($key) === $data) {
+                return true;
+            }
+
             if ($ctrl && !$shift && !$alt) {
                 if (null !== $rawCtrl && $rawCtrl === $data) {
                     return true;
@@ -1020,24 +1070,14 @@ final class KeyParser
         $actualMod = $parsed['modifier'] & ~self::LOCK_MASK;
         $expectedMod = $expectedModifier & ~self::LOCK_MASK;
 
-        if ($actualMod !== $expectedMod) {
-            return false;
+        if ($actualMod === $expectedMod && $parsed['codepoint'] === $expectedCodepoint) {
+            return true;
         }
 
-        return $parsed['codepoint'] === $expectedCodepoint;
-    }
-
-    private function matchesModifyOtherKeys(string $data, int $expectedKeycode, int $expectedModifier): bool
-    {
-        if (!preg_match('/^\x1b\[27;(\d+);(\d+)~$/', $data, $match)) {
-            return false;
-        }
-
-        $modValue = (int) $match[1];
-        $keycode = (int) $match[2];
-        $actualMod = $modValue - 1;
-
-        return $keycode === $expectedKeycode && $actualMod === $expectedModifier;
+        // Shift is part of typing the symbol, so "ctrl++" is Ctrl+Shift+= on a US layout
+        return isset($parsed['shifted_symbol'])
+            && $parsed['shifted_symbol'] === $expectedCodepoint
+            && ($actualMod & ~self::MOD_SHIFT) === $expectedMod;
     }
 
     private function rawCtrlChar(string $key): ?string

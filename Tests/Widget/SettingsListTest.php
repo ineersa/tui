@@ -11,11 +11,13 @@
 
 namespace Symfony\Component\Tui\Tests\Widget;
 
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Symfony\Component\Tui\Ansi\AnsiUtils;
 use Symfony\Component\Tui\Event\CancelEvent;
 use Symfony\Component\Tui\Event\SelectEvent;
 use Symfony\Component\Tui\Event\SettingChangeEvent;
+use Symfony\Component\Tui\Input\Keybindings;
 use Symfony\Component\Tui\Render\RenderContext;
 use Symfony\Component\Tui\Render\Renderer;
 use Symfony\Component\Tui\Style\Border;
@@ -35,6 +37,79 @@ class SettingsListTest extends TestCase
         $lines = $widget->render(new RenderContext(80, 24));
 
         $this->assertStringContainsString('Theme', $lines[0]);
+    }
+
+    /**
+     * @param string[] $expected
+     */
+    #[DataProvider('descriptionProvider')]
+    public function testDescriptionIsWrapped(string $description, int $columns, array $expected)
+    {
+        $widget = new SettingsListWidget([new SettingItem('a', 'A', 'x', $description), new SettingItem('b', 'B', 'y')]);
+        $lines = $widget->render(new RenderContext($columns, 24));
+
+        // Without the setting above, and the other setting and the hint below
+        $this->assertSame($expected, array_map(AnsiUtils::stripAnsiCodes(...), \array_slice($lines, 1, -2)));
+        foreach ($lines as $line) {
+            $this->assertLessThanOrEqual($columns, AnsiUtils::visibleWidth($line));
+        }
+    }
+
+    /**
+     * @return iterable<string, array{string, int, string[]}>
+     */
+    public static function descriptionProvider(): iterable
+    {
+        yield 'fits' => ['Color theme', 20, ['  Color theme']];
+        yield 'longer than a row' => ['The color theme of the terminal', 20, ['  The color theme of', '  the terminal']];
+        yield 'line breaks' => ["one\ntwo\r\nthree", 20, ['  one', '  two', '  three']];
+        yield 'narrower than the indent' => [str_repeat('ab ', 20), 2, []];
+    }
+
+    public function testEachRowOfTheDescriptionIsStyled()
+    {
+        [$widget, $tui] = $this->createWithTui(new SettingsListWidget([new SettingItem('a', 'A', 'x', "one\ntwo")]));
+
+        $this->assertSame(["  \x1b[90mone\x1b[39m", "  \x1b[90mtwo\x1b[39m"], \array_slice($widget->render(new RenderContext(20, 24)), 1, 2));
+    }
+
+    /**
+     * @param array<string, string[]> $keybindings
+     */
+    #[DataProvider('hintProvider')]
+    public function testHintNamesTheConfiguredKeys(array $keybindings, string $expectedHint)
+    {
+        $widget = new SettingsListWidget($this->createItems());
+        $widget->setKeybindings(new Keybindings($keybindings));
+        $lines = $widget->render(new RenderContext(80, 24));
+
+        $this->assertSame($expectedHint, AnsiUtils::stripAnsiCodes(end($lines)));
+    }
+
+    /**
+     * @return iterable<string, array{array<string, string[]>, string}>
+     */
+    public static function hintProvider(): iterable
+    {
+        yield 'default keys' => [[], '  ↑↓ Navigate  Enter/Space Activate  Esc Cancel'];
+        yield 'other keys' => [
+            ['select_up' => ['k', 'up'], 'select_down' => ['j', 'down'], 'select_confirm' => ['ctrl+y'], 'select_cancel' => ['f10']],
+            '  K/J Navigate  Ctrl+Y/Space Activate  F10 Cancel',
+        ];
+        yield 'space to confirm' => [['select_confirm' => ['space']], '  ↑↓ Navigate  Space Activate  Esc Cancel'];
+        yield 'actions without a key' => [['select_confirm' => [], 'select_cancel' => []], '  ↑↓ Navigate  Space Activate'];
+    }
+
+    public function testChangingTheKeysRendersTheHintAgain()
+    {
+        $widget = new SettingsListWidget($this->createItems());
+        $renderer = new Renderer();
+        $renderer->renderWidgetLines($widget, new RenderContext(80, 24));
+
+        $widget->setKeybindings(new Keybindings(['select_cancel' => ['f10']]));
+        $lines = $renderer->renderWidgetLines($widget, new RenderContext(80, 24))->toArray();
+
+        $this->assertSame('  ↑↓ Navigate  Enter/Space Activate  F10 Cancel', AnsiUtils::stripAnsiCodes(end($lines)));
     }
 
     public function testCycleValueRight()
@@ -266,6 +341,19 @@ class SettingsListTest extends TestCase
         // Submenu listeners should be cleaned up
         $this->assertCount(\count($selectBefore), $dispatcher->getListeners(SelectEvent::class));
         $this->assertCount(\count($cancelBefore), $dispatcher->getListeners(CancelEvent::class));
+    }
+
+    public function testALabelOrValueWithLineBreaksStaysOnItsRow()
+    {
+        $widget = new SettingsListWidget([
+            new SettingItem('a', "one\r\ntwo", "three\nfour"),
+            new SettingItem('b', "five\nsix", 'seven'),
+        ]);
+        $lines = array_map(AnsiUtils::stripAnsiCodes(...), $widget->render(new RenderContext(30, 24)));
+
+        $this->assertCount(3, $lines);
+        $this->assertSame('→ one two         three four', $lines[0]);
+        $this->assertSame('  five six             seven', $lines[1]);
     }
 
     public function testUpdateValue()

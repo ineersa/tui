@@ -36,12 +36,12 @@ use Symfony\Component\Tui\Terminal\TerminalInterface;
  */
 final class ScreenWriter
 {
-    private const PRINTABLE_ASCII = ' !"#$%&\'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~';
-
     private ?LineBufferInterface $previousLines = null;
     private int $previousWidth = 0;
     private int $hardwareCursorRow = 0;
     private int $maxLinesRendered = 0;
+    /** Number of lines left on the screen when the rendering state was cleared, until the next write repaints the screen */
+    private int $resetLineCount = 0;
     /** Number of leading lines whose current content already reached the scrollback */
     private int $scrollbackLineCount = 0;
     /** Whether the screen was cleared, so that the content starts on its first row */
@@ -187,10 +187,10 @@ final class ScreenWriter
      */
     public function reset(): void
     {
+        $this->resetLineCount = $this->getState()['line_count'];
         $this->previousLines = null;
         $this->previousCursorPos = null;
         $this->previousWidth = -1; // -1 triggers widthChanged
-        $this->hardwareCursorRow = 0;
         $this->maxLinesRendered = 0;
     }
 
@@ -207,6 +207,25 @@ final class ScreenWriter
         }
 
         $this->screenStale = true;
+    }
+
+    /**
+     * Forget what was drawn, so that the next write draws everything from the cursor on, without clearing the screen.
+     *
+     * Others may have written to the terminal since: what they left on the screen and in the scrollback is kept,
+     * unless a full repaint was already due.
+     */
+    public function restart(): void
+    {
+        if (-1 !== $this->previousWidth) {
+            $this->reset();
+            $this->previousWidth = 0; // As on first render, so that no width change is seen
+        }
+
+        $this->resetLineCount = 0;
+        $this->hardwareCursorRow = 0;
+        $this->scrollbackLineCount = 0;
+        $this->screenStale = false;
     }
 
     /**
@@ -284,7 +303,7 @@ final class ScreenWriter
     public function getState(): array
     {
         return [
-            'line_count' => null === $this->previousLines ? 0 : ($this->committedRegions ? $this->splitContentLineCount : \count($this->previousLines)),
+            'line_count' => null === $this->previousLines ? $this->resetLineCount : ($this->committedRegions ? $this->splitContentLineCount : \count($this->previousLines)),
             'cursor_row' => $this->hardwareCursorRow,
         ];
     }
@@ -487,6 +506,7 @@ final class ScreenWriter
         }
 
         $this->terminal->write($buffer);
+        $this->resetLineCount = 0;
         $this->hardwareCursorRow = max(0, \count($newLines) - 1);
         $this->scrollbackMatchesLines = true;
         $this->screenCleared = $clear;
@@ -623,7 +643,7 @@ final class ScreenWriter
             $lineWidth = null;
             $lineLength = \strlen($line);
 
-            if ($lineLength === strcspn($line, "\x1b\t") && $lineLength === strspn($line, self::PRINTABLE_ASCII)) {
+            if (!preg_match('/[^\x20-\x7E]/', $line)) {
                 $lineWidth = $lineLength;
             } elseif (!AnsiUtils::containsImage($line)) {
                 $lineWidth = AnsiUtils::visibleWidth($line);
@@ -639,6 +659,7 @@ final class ScreenWriter
                 $this->terminal->write($buffer);
 
                 $this->hardwareCursorRow = $i;
+                $this->resetLineCount = max($previousLineCount, $i + 1);
                 // Force a full re-render with screen clear on next call
                 // since the screen is now in a partially updated state
                 $this->previousLines = null;

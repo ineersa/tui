@@ -1069,6 +1069,39 @@ class RendererTest extends TestCase
         $this->assertNull($renderer->getWidgetRect($orphan));
     }
 
+    public function testWidgetPositionTrackingForgetsChildrenOfAnEmptiedHorizontalLayout()
+    {
+        $renderer = new Renderer();
+        $root = new ContainerWidget();
+        $root->setStyle(new Style()->withDirection(Direction::Horizontal));
+        $root->add($left = new TextWidget('Left'));
+        $root->add($right = new TextWidget('Right'));
+
+        $renderer->renderFrame($root, 40, 10);
+        $left->setText('');
+        $right->setText('');
+        $renderer->renderFrame($root, 40, 10);
+
+        $this->assertNull($renderer->getWidgetRect($left));
+        $this->assertNull($renderer->getWidgetRect($right));
+    }
+
+    public function testWidgetPositionTrackingForgetsHorizontalChildrenThatNoLongerFit()
+    {
+        $renderer = new Renderer();
+        $root = new ContainerWidget();
+        $root->setStyle(new Style()->withDirection(Direction::Horizontal));
+        $root->add(new TextWidget('A'));
+        $root->add(new TextWidget('B'));
+        $root->add($last = new TextWidget('C'));
+
+        $renderer->renderFrame($root, 3, 10);
+        $this->assertSame(2, $renderer->getWidgetRect($last)?->col);
+
+        $renderer->renderFrame($root, 2, 10);
+        $this->assertNull($renderer->getWidgetRect($last));
+    }
+
     public function testWidgetPositionTrackingForNonFillChildAfterFillChild()
     {
         $renderer = new Renderer();
@@ -1600,6 +1633,23 @@ class RendererTest extends TestCase
         $lines = $renderer->renderFrame($root, 10, 5)->toArray();
 
         $this->assertSame(10, AnsiUtils::visibleWidth($lines[0]));
+    }
+
+    public function testWidgetLinesDoNotNeedToBeAList()
+    {
+        $renderer = new Renderer();
+        $root = new ContainerWidget();
+        $root->add(new class extends AbstractWidget {
+            public function render(RenderContext $context): array
+            {
+                return [0 => 'a', 2 => 'c'];
+            }
+        });
+
+        $lines = $renderer->renderFrame($root, 10, 5);
+
+        $this->assertSame(['a', 'c'], $lines->toArray());
+        $this->assertSame('c', $lines->getLine(1));
     }
 
     // ---------------------------------------------------------------

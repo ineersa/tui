@@ -240,6 +240,22 @@ class EditorTest extends TestCase
         $tui->stop();
     }
 
+    public function testTypeKeysInTheXtermFormat()
+    {
+        [$editor, $tui] = $this->createEditorWithTui();
+        $tui->start();
+        $tui->setFocus($editor);
+
+        // Shift+E, Shift+Enter, Shift+A, Shift+B, then Shift+Backspace
+        foreach (["\x1b[27;2;69~", "\x1b[27;2;13~", "\x1b[27;2;65~", "\x1b[27;2;66~", "\x1b[27;2;127~"] as $data) {
+            $tui->handleInput($data);
+        }
+
+        $this->assertSame("E\nA", $editor->getText());
+
+        $tui->stop();
+    }
+
     #[DataProvider('ctrlJProvider')]
     public function testCtrlJInsertsANewLine(bool $kitty, string $ctrlJ)
     {
@@ -739,6 +755,45 @@ class EditorTest extends TestCase
             ["\x1b[H", "\x1d", "\x1b[57404u"],
             'aX5b5',
         ];
+    }
+
+    public function testUpAndDownMoveThroughTheRowsOfAWrappedLine()
+    {
+        $editor = (new EditorWidget())->setText("x\naaa bbb ccc");
+        $editor->render(new RenderContext(5, 24));
+
+        $editor->handleInput("\x1b[B"); // Down
+        $editor->handleInput("\x1b[B"); // Down
+        $editor->handleInput('1');
+        $this->assertSame("x\naaa 1bbb ccc", $editor->getText());
+
+        $editor->handleInput("\x1b[B"); // Down
+        $editor->handleInput("\x1b[B"); // Down, to the end of the line
+        $editor->handleInput('2');
+        $this->assertSame("x\naaa 1bbb ccc2", $editor->getText());
+
+        foreach (range(1, 4) as $_) {
+            $editor->handleInput("\x1b[A"); // Up, to the start of the first line in the end
+        }
+        $editor->handleInput('3');
+        $this->assertSame("3x\naaa 1bbb ccc2", $editor->getText());
+    }
+
+    public function testPageDownShowsEveryWrappedLine()
+    {
+        $editor = new EditorWidget();
+        $editor->setText(implode("\n", array_map(static fn (int $i) => "L$i ".str_repeat('word ', 12), range(1, 10))));
+        $context = new RenderContext(20, 24);
+
+        $seen = implode("\n", $editor->render($context));
+        foreach (range(1, 9) as $_) {
+            $editor->handleInput("\x1b[6~"); // Page Down
+            $seen .= implode("\n", $editor->render($context));
+        }
+
+        foreach (range(1, 10) as $i) {
+            $this->assertStringContainsString("L$i ", $seen);
+        }
     }
 
     public function testPageScrollDown()
@@ -1244,6 +1299,92 @@ class EditorTest extends TestCase
         $this->assertSame('new content', $editor->getText());
     }
 
+    /**
+     * @param list<string> $keys
+     */
+    #[DataProvider('editAroundPasteMarkerProvider')]
+    public function testPasteMarkerIsEditedAsAWhole(string $before, string $after, array $keys, string $expected)
+    {
+        $editor = new EditorWidget();
+        $content = $this->generateLargeContent(12);
+
+        if ('' !== $before) {
+            $editor->handleInput($before);
+        }
+        $this->simulatePaste($editor, $content);
+        if ('' !== $after) {
+            $editor->handleInput($after);
+        }
+
+        foreach ($keys as $key) {
+            $editor->handleInput($key);
+        }
+
+        $this->assertSame(str_replace('{paste}', $content, $expected), $editor->getText());
+    }
+
+    /**
+     * @return iterable<string, array{string, string, list<string>, string}>
+     */
+    public static function editAroundPasteMarkerProvider(): iterable
+    {
+        $left = "\x1b[D";
+        $right = "\x1b[C";
+        $wordLeft = "\x1b[1;3D";
+        $wordRight = "\x1b[1;3C";
+        $home = "\x01";
+        $backspace = "\x7f";
+        $delete = "\x1b[3~";
+        $deleteWordBackward = "\x17";
+        $deleteWordForward = "\x1bd";
+        $undo = "\x1f";
+        $yank = "\x19";
+
+        yield 'Backspace after it' => ['a', '', [$backspace], 'a'];
+        yield 'Delete before it' => ['', 'b', [$home, $delete], 'b'];
+        yield 'Ctrl+W after it' => ['a ', '', [$deleteWordBackward], 'a '];
+        yield 'Ctrl+W after it and a space' => ['a ', ' ', [$deleteWordBackward], 'a '];
+        yield 'Ctrl+W after punctuation that follows it' => ['', '...', [$deleteWordBackward], '{paste}'];
+        yield 'Alt+D before it' => ['', ' b', [$home, $deleteWordForward], ' b'];
+        yield 'Alt+D before a space and it' => [' ', 'b', [$home, $deleteWordForward], 'b'];
+        yield 'Alt+D before punctuation that precedes it' => ['...', '', [$home, $deleteWordForward], '{paste}'];
+        yield 'Left over it' => ['a', '', [$left, 'Z'], 'aZ{paste}'];
+        yield 'Right over it' => ['', 'b', [$home, $right, 'Z'], '{paste}Zb'];
+        yield 'Left over a combining character that follows it' => ['a', "\u{301}", [$left, 'Z'], "a{paste}Z\u{301}"];
+        yield 'Backspace after a combining character that follows it' => ['a', "\u{301}", [$backspace], 'a{paste}'];
+        yield 'Alt+Left over it' => ['a', '', [$wordLeft, 'Z'], 'aZ{paste}'];
+        yield 'Alt+Left to it' => ['a', '...', [$wordLeft, 'Z'], 'a{paste}Z...'];
+        yield 'Alt+Right over it' => ['', 'b', [$home, $wordRight, 'Z'], '{paste}Zb'];
+        yield 'Alt+Right to it' => ['...', '', [$home, $wordRight, 'Z'], '...Z{paste}'];
+        yield 'Up into it' => ['', '', ["\x1b[13;2u", 'abcdefgh', "\x1b[A", 'Z'], "Z{paste}\nabcdefgh"];
+        yield 'Backspace, then undo' => ['a', '', [$backspace, $undo], 'a{paste}'];
+        yield 'Ctrl+W, then yank twice' => ['', '', [$deleteWordBackward, $yank, $yank], '{paste}{paste}'];
+        yield 'jump forward past it' => ['', 'p', [$home, "\x1d", 'p', 'Z'], '{paste}Zp'];
+        yield 'jump backward past it' => ['p', '', ["\x1b\x1d", 'p', 'Z'], 'Zp{paste}'];
+        yield 'jump without a match outside it' => ['', 'b', ["\x1b\x1d", 'p', 'Z'], '{paste}bZ'];
+    }
+
+    public function testDeletingOneOfTwoAdjacentPasteMarkersKeepsTheOther()
+    {
+        $editor = new EditorWidget();
+        $this->simulatePaste($editor, $this->generateLargeContent(12, 'alpha'));
+        $this->simulatePaste($editor, $beta = $this->generateLargeContent(12, 'beta'));
+
+        $editor->handleInput("\x1b[D");
+        $editor->handleInput("\x7f");
+
+        $this->assertSame($beta, $editor->getText());
+    }
+
+    public function testTextThatLooksLikeAPasteMarkerIsEditedByCharacter()
+    {
+        $editor = new EditorWidget();
+        $editor->handleInput('[paste #1 +12 lines <0123456789abcdef>]');
+        $editor->handleInput("\x7f");
+
+        $this->assertSame('[paste #1 +12 lines <0123456789abcdef>', $editor->getText());
+    }
+
     public function testMultipleLargePastesExpandCorrectly()
     {
         $editor = new EditorWidget();
@@ -1523,8 +1664,8 @@ class EditorTest extends TestCase
         $tui->start();
         $tui->processRender();
 
-        // Navigate down past the visible area
-        for ($i = 0; $i < 10; ++$i) {
+        // Navigate down past the visible area, over the 2 rows of each line
+        for ($i = 0; $i < 20; ++$i) {
             $terminal->simulateInput("\x1b[B"); // Down arrow
             $tui->processRender();
         }

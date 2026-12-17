@@ -12,6 +12,7 @@
 namespace Symfony\Component\Tui\Widget;
 
 use Symfony\Component\Tui\Ansi\AnsiUtils;
+use Symfony\Component\Tui\Ansi\TextWrapper;
 use Symfony\Component\Tui\Event\CancelEvent;
 use Symfony\Component\Tui\Event\SelectEvent;
 use Symfony\Component\Tui\Event\SettingChangeEvent;
@@ -233,15 +234,15 @@ class SettingsListWidget extends AbstractWidget implements FocusableInterface, P
             $lines[] = $line;
 
             // Add description for selected item
-            if ($isSelected && null !== $item->getDescription()) {
-                $descLine = '  '.$this->applyElement('description', $item->getDescription());
-                $descLine = AnsiUtils::truncateToWidth($descLine, $columns);
-                $lines[] = $descLine;
+            if ($isSelected && null !== $item->getDescription() && $columns > 2) {
+                foreach (TextWrapper::wrapTextWithAnsi($item->getDescription(), $columns - 2) as $descLine) {
+                    $lines[] = '  '.$this->applyElement('description', $descLine);
+                }
             }
         }
 
         // Add hint
-        $hint = $this->applyElement('hint', '  ↑↓ Navigate  Enter/Space Activate  Esc Cancel');
+        $hint = $this->applyElement('hint', $this->getHint());
         $hint = AnsiUtils::truncateToWidth($hint, $columns);
         $lines[] = $hint;
 
@@ -312,12 +313,10 @@ class SettingsListWidget extends AbstractWidget implements FocusableInterface, P
     private function renderItem(SettingItem $item, bool $isSelected, int $columns): string
     {
         $cursor = $isSelected ? '→ ' : '  ';
-        $label = $isSelected
-            ? $this->applyElement('label-selected', $item->getLabel())
-            : $item->getLabel();
-        $value = $isSelected
-            ? $this->applyElement('value-selected', $item->getCurrentValue())
-            : $this->applyElement('value', $item->getCurrentValue());
+        // A line break would add a row that the widget does not count
+        [$label, $value] = preg_replace('/[\r\n]+/', ' ', [$item->getLabel(), $item->getCurrentValue()]);
+        $label = $isSelected ? $this->applyElement('label-selected', $label) : $label;
+        $value = $this->applyElement($isSelected ? 'value-selected' : 'value', $value);
 
         // Calculate spacing
         $labelWidth = AnsiUtils::visibleWidth($cursor.$label);
@@ -327,6 +326,35 @@ class SettingsListWidget extends AbstractWidget implements FocusableInterface, P
         $line = $cursor.$label.str_repeat(' ', $spacing).$value;
 
         return AnsiUtils::truncateToWidth($line, $columns);
+    }
+
+    private function getHint(): string
+    {
+        $kb = $this->getKeybindings();
+        $name = static fn (string $action): ?string => match ($key = $kb->getBindings($action)[0] ?? null) {
+            null => null,
+            'up' => '↑',
+            'down' => '↓',
+            'escape', 'esc' => 'Esc',
+            default => ucwords(str_replace('_', ' ', $key), ' +'),
+        };
+
+        $up = $name('select_up');
+        $down = $name('select_down');
+
+        $hint = '';
+        foreach ([
+            'Navigate' => '↑' === $up && '↓' === $down ? ['↑↓'] : [$up, $down],
+            // Space always activates, see handleInput()
+            'Activate' => [$name('select_confirm'), 'Space'],
+            'Cancel' => [$name('select_cancel')],
+        ] as $action => $keys) {
+            if ($keys = array_unique(array_filter($keys, static fn ($key) => null !== $key))) {
+                $hint .= '  '.implode('/', $keys).' '.$action;
+            }
+        }
+
+        return $hint;
     }
 
     private function activateCurrentItem(): void
