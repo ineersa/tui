@@ -14,6 +14,7 @@ namespace Symfony\Component\Tui\Tests\Terminal;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Revolt\EventLoop;
+use Revolt\EventLoop\Driver\StreamSelectDriver;
 use Symfony\Component\Tui\Terminal\Terminal;
 
 class TerminalTest extends TestCase
@@ -267,6 +268,32 @@ class TerminalTest extends TestCase
         fclose($pipes[2]);
 
         $this->assertSame(0, proc_close($process), $errors);
+        $this->assertStringEndsWith('[closed: EOF][stdin no longer watched]', $output);
+        $this->assertSame(1, substr_count($output, '[closed:'));
+    }
+
+    public function testStdinReadErrorIsReportedOnce()
+    {
+        if ('Linux' !== \PHP_OS_FAMILY) {
+            $this->markTestSkipped('Reading a directory descriptor fails with EISDIR on Linux.');
+        }
+
+        // select() reports a directory as readable but read() fails. libuv cannot poll directories.
+        $process = proc_open([\PHP_BINARY, '-d', 'display_errors=stderr', \dirname(__DIR__).'/Fixtures/stdin_at_eof.php'], [
+            0 => ['file', __DIR__, 'r'],
+            1 => ['pipe', 'w'],
+            2 => ['pipe', 'w'],
+        ], $pipes, null, ['REVOLT_DRIVER' => StreamSelectDriver::class]);
+        $output = stream_get_contents($pipes[1]);
+        fclose($pipes[1]);
+        $errors = stream_get_contents($pipes[2]);
+        fclose($pipes[2]);
+
+        $this->assertSame(0, proc_close($process), $errors);
+        $this->assertStringContainsString('errno=21', $errors);
+        $this->assertStringContainsString('[closed: fread():', $output);
+        $this->assertStringContainsString('errno=21', $output);
+        $this->assertSame(1, substr_count($output, '[closed:'));
         $this->assertStringEndsWith('[stdin no longer watched]', $output);
     }
 

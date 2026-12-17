@@ -14,6 +14,7 @@ namespace Symfony\Component\Tui\Terminal;
 use Revolt\EventLoop;
 use Symfony\Component\EventDispatcher\EventDispatcher;
 use Symfony\Component\EventDispatcher\EventDispatcherInterface;
+use Symfony\Component\Tui\Event\StdinClosedEvent;
 use Symfony\Component\Tui\Input\StdinBuffer;
 
 /**
@@ -127,10 +128,17 @@ final class Terminal implements TerminalInterface
 
         // Register STDIN watcher with Revolt's event loop for non-blocking input
         $this->stdinCallbackId = EventLoop::onReadable(\STDIN, function (): void {
+            $previousError = error_get_last();
             $data = fread(\STDIN, 4096);
             if (false !== $data && '' !== $data) {
                 $this->processInput($data);
-            } elseif (false === $data || stream_get_meta_data(\STDIN)['eof']) {
+
+                return;
+            }
+
+            $error = error_get_last();
+            $eof = stream_get_meta_data(\STDIN)['eof'];
+            if (false === $data || $eof) {
                 // A stream at EOF stays readable, so watching it would run this callback on every turn of the loop.
                 // An empty read without EOF only means that no data is ready yet.
                 $this->stopReadingStdin();
@@ -138,6 +146,11 @@ final class Terminal implements TerminalInterface
                 // Keep the event loop alive. Without pcntl, nothing else may be left to wait for and the loop would end.
                 // With pcntl, a loop that only waits for a signal can fail on PHP 8.6, as usleep() rejects an endless sleep there.
                 $this->keepAliveTimerId = EventLoop::repeat(self::KEEP_ALIVE_INTERVAL, static function (): void {});
+
+                // A failed read can return an empty string and set EOF. Preserve the notice
+                // without intercepting PHP errors or attributing an earlier warning to this read.
+                $message = null !== $error && $error !== $previousError && __FILE__ === $error['file'] && str_starts_with($error['message'], 'fread():') ? $error['message'] : null;
+                $this->eventDispatcher->dispatch(new StdinClosedEvent($eof, false === $data, $message));
             }
         });
     }

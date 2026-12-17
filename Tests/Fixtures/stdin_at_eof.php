@@ -11,6 +11,7 @@
 
 use Revolt\EventLoop;
 use Revolt\EventLoop\CallbackType;
+use Symfony\Component\Tui\Event\StdinClosedEvent;
 use Symfony\Component\Tui\Terminal\Terminal;
 
 $vendor = __DIR__;
@@ -20,6 +21,9 @@ while (!file_exists($vendor.'/vendor')) {
 require $vendor.'/vendor/autoload.php';
 
 $terminal = new Terminal();
+$terminal->getEventDispatcher()->addListener(StdinClosedEvent::class, static function (StdinClosedEvent $event): void {
+    echo '[closed: '.($event->error ?? 'EOF').']';
+});
 $terminal->start(static function (): void {}, static function (): void {}, static function (): void {});
 
 // Give the loop a few turns, so that STDIN has been polled at least once whatever the driver
